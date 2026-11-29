@@ -17,11 +17,7 @@
 </div>
 
 ## 🌐 Visit Live Site
-
 **[🔗 https://fundmanager-api-aphxbabxdvd2g5a0.uaenorth-01.azurewebsites.net](https://fundmanager-api-aphxbabxdvd2g5a0.uaenorth-01.azurewebsites.net)**
-
-Access the production cloud backend — health check, APK download, and live API portal.
-
 ---
 
 ## Overview
@@ -84,72 +80,6 @@ flowchart TD
 
 ---
 
-## Project Structure
-
-```
-fundmanager/
-├── .github/
-│   └── workflows/
-│       ├── build-apk.yml               # Automated Android standalone APK compiler
-│       └── main_fundmanager-api.yml     # Automated Azure App Service CI/CD deployer
-├── assets/                             # Vector brand assets & launcher icons
-│   ├── icon.png                        # App launcher icon
-│   ├── splash-icon.png                 # Centered splash screen emblem
-│   ├── android-icon-foreground.png     # Adaptive icon foreground
-│   ├── android-icon-background.png     # Adaptive icon background
-│   ├── android-icon-monochrome.png     # Android 13+ monochrome icon
-│   └── favicon.png                     # Web browser favicon
-├── server/                             # Cloud backend service
-│   ├── index.js                        # Hardened Express 5 server & OTA Protocol v1 engine
-│   ├── pdfGenerator.js                 # Executive PDF tabular financial statement generator
-│   ├── package.json                    # Backend dependencies (mongoose, nodemailer, pdfkit, etc.)
-│   ├── .env.example                    # Backend environment template
-│   ├── public/                         # Minimal clean portal & APK distribution
-│   │   ├── index.html                  # Responsive portal landing page
-│   │   └── favicon.svg                 # Web favicon
-│   └── updates/                        # Exported Over-The-Air Hermes bytecode bundles
-│       └── 1.0.0/                      # Version 1.0.0 production update bundle
-├── src/                                # Mobile client source code
-│   ├── components/                     # Reusable UI components (Boxy Neo-Brutalist)
-│   │   ├── AnalysisView.tsx            # Financial health score, category ranking & insights
-│   │   ├── BalanceCard.tsx             # Total balance & metric overview cards
-│   │   ├── FilterBar.tsx               # Instant search, type filter chips & date badges
-│   │   ├── Header.tsx                  # Profile, theme switch, auto-sync indicator
-│   │   ├── LineChart.tsx               # High-performance SVG line & area charts
-│   │   ├── LoanDetailSheet.tsx         # Loan breakdown, payment logger & settlement history
-│   │   ├── LoanList.tsx                # To Pay / To Receive lists with progress bars
-│   │   ├── LoanSheet.tsx               # Modal to create/edit debt or loan records
-│   │   ├── LoanSummaryCard.tsx         # Outstanding principal & accrued interest summary
-│   │   ├── ProfileSheet.tsx            # Profile edit, OTA updater & biometric toggle
-│   │   ├── TransactionList.tsx         # FlatList with date grouping & email export modal
-│   │   ├── TransactionSheet.tsx        # Keyboard-avoiding CRUD modal
-│   │   └── layout/MobileFrame.tsx      # Cross-platform responsive viewport
-│   ├── context/                        # Global state providers
-│   │   ├── AuthContext.tsx             # Authentication, biometrics & cloud API config
-│   │   ├── LoanContext.tsx             # Loan & debt lifecycle state & auto-sync
-│   │   ├── ToastContext.tsx            # Floating toast notification system
-│   │   └── TransactionContext.tsx      # Financial state, two-way sync & calculations
-│   ├── screens/
-│   │   ├── AuthScreen.tsx              # Login & registration screen
-│   │   └── MainScreen.tsx              # Main dashboard with 4-tab switcher
-│   ├── theme/                          # Design tokens & color system
-│   │   ├── colors.ts                   # Hex color tokens (light & dark palettes)
-│   │   └── ThemeContext.tsx            # Persistent theme provider
-│   ├── types/                          # TypeScript definitions
-│   │   └── index.ts                    # Core interfaces & types
-│   └── utils/                          # Pure utility functions
-│       ├── crypto.ts                   # UUID generation & password hashing
-│       ├── formatters.ts               # Currency (NRS), locale (en-IN), dates & times
-│       ├── loanCalculations.ts         # Accrued interest, payoff timelines & summaries
-│       └── sampleData.ts               # Sample transaction seeder
-├── App.tsx                             # Application entry with splash coordination
-├── app.json                            # Expo SDK 58 application manifest & native config
-├── eas.json                            # EAS build configuration
-└── package.json                        # Client dependencies
-```
-
----
-
 ## Frequently Asked Questions
 
 <details>
@@ -178,5 +108,3 @@ Yes. All transactions and loans stored locally are retained on your physical dev
 
 In the Transactions tab, tap the **Export PDF** button. You can review your active filters (e.g. date range or search query) and enter your email address. The backend compiles a clean, executive tabular PDF statement and delivers it directly to your inbox.
 </details>
-
-# Final release
