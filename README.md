@@ -20,3 +20,4 @@ Suwan's FundManager helps you track income & expenses, manage loans & debts (to-
 - Biometric login, dark/light theme, OTA updates
 
 **Stack:** React Native 0.88 · Expo SDK 58 · TypeScript · AsyncStorage · MongoDB Atlas · Express 5 · Azure App Service
+
