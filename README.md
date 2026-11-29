@@ -8,12 +8,6 @@ Offline-first personal finance, debt & loan manager with cloud sync, built with 
   <a href="https://github.com/suwandhital/fundmanager/releases/latest"><img src="https://img.shields.io/badge/Release-v1.2.0-6366f1?style=flat-square&logo=github" alt="Release"/></a>
 </p>
 
-## 🌐 Visit Live Site
-
-**[https://fundmanager-api-aphxbabxdvd2g5a0.uaenorth-01.azurewebsites.net](https://fundmanager-api-aphxbabxdvd2g5a0.uaenorth-01.azurewebsites.net)**
-
-Production cloud backend — health check, APK download, and live API portal.
-
 ## About
 
 Suwan's FundManager helps you track income & expenses, manage loans & debts (to-pay / to-receive), view financial analytics, and export PDF statements to email. It works 100% offline with local storage and automatically syncs to MongoDB Atlas via Azure when online.
