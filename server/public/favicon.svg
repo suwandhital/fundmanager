@@ -25,3 +25,5 @@
   <circle cx="86" cy="74" r="10" fill="#ecfdf5" stroke="#10b981" stroke-width="2.2"/>
   <path d="M82 76 L86 71 L90 76 M86 71 L86 80" stroke="#10b981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
+
+<!-- Final release -->

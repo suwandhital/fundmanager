@@ -45,3 +45,5 @@ config.server.enhanceMiddleware = (metroMiddleware, server) => {
 
 module.exports = config;
 
+
+// Final release

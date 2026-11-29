@@ -66,3 +66,4 @@ jobs:
           slot-name: 'Production'
           package: .
           publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE_2F9CDD1072964B2D86A4C36EAB210AC6 }}
+# Final release

@@ -194,3 +194,5 @@ const styles = StyleSheet.create({
     marginHorizontal: 8,
   },
 });
+
+// Final release

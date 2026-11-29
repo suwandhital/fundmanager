@@ -31,5 +31,6 @@
   },
   "submit": {
     "production": {}
-  }
+  },
+  "_finalRelease": true
 }

@@ -263,3 +263,5 @@ export const useLoans = (): LoanContextType => {
   if (!context) throw new Error('useLoans must be used within a LoanProvider');
   return context;
 };
+
+// Final release

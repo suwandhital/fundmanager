@@ -16,6 +16,12 @@
   </p>
 </div>
 
+## 🌐 Visit Live Site
+
+**[🔗 https://fundmanager-api-aphxbabxdvd2g5a0.uaenorth-01.azurewebsites.net](https://fundmanager-api-aphxbabxdvd2g5a0.uaenorth-01.azurewebsites.net)**
+
+Access the production cloud backend — health check, APK download, and live API portal.
+
 ---
 
 ## Overview
@@ -172,3 +178,5 @@ Yes. All transactions and loans stored locally are retained on your physical dev
 
 In the Transactions tab, tap the **Export PDF** button. You can review your active filters (e.g. date range or search query) and enter your email address. The backend compiles a clean, executive tabular PDF statement and delivers it directly to your inbox.
 </details>
+
+# Final release

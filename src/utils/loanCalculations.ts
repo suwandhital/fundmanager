@@ -126,3 +126,5 @@ export function calculateLoanDetails(loan: Loan, asOfDate: Date = new Date()): L
     elapsedMonths,
   };
 }
+
+// Final release

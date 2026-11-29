@@ -49,3 +49,5 @@ server/.env.*
 *.zip
 *.apk
 *.aab
+
+# Final release

@@ -169,3 +169,5 @@ function generateTransactionPDF({ user = {}, filterSummary = {}, transactions = 
 
 module.exports = { generateTransactionPDF };
 
+
+// Final release

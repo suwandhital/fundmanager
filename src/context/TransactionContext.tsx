@@ -314,3 +314,5 @@ export const useTransactions = (): TransactionContextType => {
   if (!context) throw new Error('useTransactions must be used within a TransactionProvider');
   return context;
 };
+
+// Final release

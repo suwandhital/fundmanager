@@ -93,3 +93,5 @@ export const hexToRgba = (hex: string, a: number): string => {
   const b = parseInt(clean.slice(4, 6), 16) || 0;
   return `rgba(${r}, ${g}, ${b}, ${a})`;
 };
+
+// Final release

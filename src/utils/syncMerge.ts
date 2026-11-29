@@ -26,3 +26,5 @@ export function mergeRemoteAndLocal<T extends SyncItem>(
 export function sortByTime<T extends SyncItem>(list: T[], key: 'updatedAt' | 'time' | 'createdAt' = 'updatedAt'): T[] {
   return [...list].sort((a, b) => (b[key] || 0) - (a[key] || 0));
 }
+
+// Final release

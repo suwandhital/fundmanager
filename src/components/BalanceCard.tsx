@@ -191,3 +191,5 @@ const styles = StyleSheet.create({
     color: '#f87171',
   },
 });
+
+// Final release

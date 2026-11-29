@@ -60,5 +60,6 @@
       ],
       "expo-status-bar"
     ]
-  }
+  },
+  "_finalRelease": true
 }

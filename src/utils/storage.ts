@@ -50,3 +50,5 @@ export async function saveCollection(kind: Kind, userId: string, email: string |
   await AsyncStorage.setItem(KEY(kind, userId), json);
   if (email) await AsyncStorage.setItem(KEY(kind, email), json).catch(() => {});
 }
+
+// Final release
