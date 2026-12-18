@@ -337,6 +337,7 @@
           </svg>
           Download APK (Android)
         </a>
+        <span id="buildInfo" style="display:block;width:100%;margin-top:8px;font-size:12px;opacity:.65"></span>
         <a href="https://github.com/suwandhital/fundmanager" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">
           View Repository
         </a>
@@ -395,6 +396,15 @@
   </footer>
 
   <script>
+    fetch('/api/version')
+      .then(res => res.json())
+      .then(v => {
+        const parts = ['v' + v.appVersion];
+        if (v.commit) parts.push('build ' + v.commit);
+        if (v.builtAt) parts.push('updated ' + new Date(v.builtAt).toLocaleDateString());
+        document.getElementById('buildInfo').textContent = parts.join(' · ') + ' · installed apps update automatically';
+      })
+      .catch(() => {});
     const t0 = performance.now();
     fetch('/api/health')
       .then(res => res.json())
@@ -411,4 +421,3 @@
 </body>
 </html>
 
-<!-- Final release -->

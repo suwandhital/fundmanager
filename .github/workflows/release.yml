@@ -1,0 +1,257 @@
+# One pipeline for everything. On every push to main:
+#   1. check   – typecheck, lint, server syntax; compute the native "fingerprint" runtime version.
+#   2. android – ONLY when native code/config changed (new fingerprint): build, sign, and publish
+#                a GitHub Release with FundManager.apk. Installed apps show an "update" banner.
+#   3. deploy  – export the JS bundle, sign the OTA manifest, deploy the API + website to Azure.
+#                Installed apps download the update silently and apply it on the next resume.
+#
+# Required repository secrets:
+#   AZUREAPPSERVICE_PUBLISHPROFILE_2F9CDD1072964B2D86A4C36EAB210AC6  (existing)
+#   EXPO_UPDATES_PRIVATE_KEY     contents of keys/private-key.pem
+#   ANDROID_KEYSTORE_BASE64      contents of keys/release.p12.base64
+#   ANDROID_KEYSTORE_PASSWORD    contents of keys/keystore-password.txt
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      force_apk:
+        description: 'Build and publish a new APK even if native code is unchanged'
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22.x'
+  PUBLIC_URL: https://fundmanager-api-aphxbabxdvd2g5a0.uaenorth-01.azurewebsites.net
+  EXPO_PUBLIC_API_URL: https://fundmanager-api-aphxbabxdvd2g5a0.uaenorth-01.azurewebsites.net
+  REPO_URL: https://github.com/${{ github.repository }}
+
+jobs:
+  check:
+    name: Check & fingerprint
+    runs-on: ubuntu-latest
+    outputs:
+      runtime: ${{ steps.rt.outputs.runtime }}
+      tag: ${{ steps.rt.outputs.tag }}
+      app_version: ${{ steps.rt.outputs.app_version }}
+      needs_apk: ${{ steps.rel.outputs.needs_apk }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
+
+      - run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Lint
+        run: npx expo lint
+
+      - name: Server checks
+        working-directory: server
+        run: npm ci --omit=dev && npm test
+
+      - name: Resolve native runtime version (fingerprint)
+        id: rt
+        run: |
+          RUNTIME=$(npx expo-updates runtimeversion:resolve --platform android | tail -1 | node -pe 'JSON.parse(require("fs").readFileSync(0)).runtimeVersion')
+          if [ -z "$RUNTIME" ]; then echo "::error::Could not resolve runtime version"; exit 1; fi
+          echo "runtime=$RUNTIME" >> "$GITHUB_OUTPUT"
+          echo "tag=android-${RUNTIME:0:12}" >> "$GITHUB_OUTPUT"
+          echo "app_version=$(node -p 'require("./app.json").expo.version')" >> "$GITHUB_OUTPUT"
+          echo "Runtime version: $RUNTIME"
+
+      - name: Is a native build needed?
+        id: rel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ inputs.force_apk }}" = "true" ]; then
+            echo "needs_apk=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "${{ steps.rt.outputs.tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "APK for this runtime already published; shipping as OTA update only."
+            echo "needs_apk=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Native layer changed; a new APK will be built."
+            echo "needs_apk=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  android:
+    name: Build & publish APK
+    needs: check
+    if: needs.check.outputs.needs_apk == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      ANDROID_VERSION_CODE: ${{ github.run_number }}${{ github.run_attempt }}
+    steps:
+      - name: Verify signing secrets
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KS" ] || [ -z "$KP" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD secrets are missing."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - run: npm ci
+
+      - name: Prebuild native project
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Verify runtime version is stable after prebuild
+        run: |
+          AFTER=$(npx expo-updates runtimeversion:resolve --platform android | tail -1 | node -pe 'JSON.parse(require("fs").readFileSync(0)).runtimeVersion')
+          if [ "$AFTER" != "${{ needs.check.outputs.runtime }}" ]; then
+            echo "::error::Runtime changed after prebuild ($AFTER != ${{ needs.check.outputs.runtime }}); OTA updates would not reach this APK."
+            exit 1
+          fi
+
+      - name: Compile release APK
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
+
+      - name: Sign APK with release key
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          echo "$KS" | base64 -d > "$RUNNER_TEMP/release.p12"
+          mkdir -p apk-output
+          "$BT/apksigner" sign \
+            --ks "$RUNNER_TEMP/release.p12" --ks-type PKCS12 --ks-pass env:KS_PASS \
+            --ks-key-alias fundmanager \
+            --out apk-output/FundManager.apk \
+            android/app/build/outputs/apk/release/app-release.apk
+          "$BT/apksigner" verify --print-certs apk-output/FundManager.apk | grep -i "SHA-256"
+          rm -f "$RUNNER_TEMP/release.p12"
+          ls -lh apk-output/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: FundManager v${{ needs.check.outputs.app_version }} (build ${{ env.ANDROID_VERSION_CODE }})
+          make_latest: 'true'
+          files: apk-output/FundManager.apk
+          body: |
+            Android build `${{ env.ANDROID_VERSION_CODE }}` from ${{ github.sha }}.
+
+            - **Install:** download `FundManager.apk` below. Future app changes arrive automatically as over-the-air updates; you only need a new APK when the app shows a "New version available" banner.
+            - **Runtime:** `${{ needs.check.outputs.runtime }}`
+
+  deploy:
+    name: Deploy API, website & OTA update
+    needs: [check, android]
+    if: always() && needs.check.result == 'success' && (needs.android.result == 'success' || needs.android.result == 'skipped')
+    runs-on: ubuntu-latest
+    environment:
+      name: Production
+      url: ${{ env.PUBLIC_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
+
+      - run: npm ci
+
+      - name: Export & sign OTA update
+        env:
+          EXPO_UPDATES_PRIVATE_KEY: ${{ secrets.EXPO_UPDATES_PRIVATE_KEY }}
+          RUNTIME: ${{ needs.check.outputs.runtime }}
+        run: |
+          npx expo export --platform android --output-dir "server/updates/$RUNTIME"
+          npx expo config --type public --json > expo-config.json
+          node scripts/build-ota.mjs --dir "server/updates/$RUNTIME" --runtime "$RUNTIME" \
+            --public-url "$PUBLIC_URL" --expo-config expo-config.json --require-signature
+
+      - name: Write release metadata
+        env:
+          RUNTIME: ${{ needs.check.outputs.runtime }}
+          APP_VERSION: ${{ needs.check.outputs.app_version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            fs.writeFileSync("server/release.json", JSON.stringify({
+              appVersion: process.env.APP_VERSION,
+              runtimeVersion: process.env.RUNTIME,
+              apkUrl: `${process.env.REPO_URL}/releases/latest/download/FundManager.apk`,
+              releaseUrl: `${process.env.REPO_URL}/releases/latest`,
+              commit: process.env.GITHUB_SHA.slice(0, 7),
+              builtAt: new Date().toISOString(),
+            }, null, 2));'
+          cat server/release.json
+
+      - name: Install server production dependencies
+        working-directory: server
+        run: npm ci --omit=dev
+
+      - name: Deploy to Azure App Service
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: fundmanager-api
+          slot-name: Production
+          package: server
+          publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE_2F9CDD1072964B2D86A4C36EAB210AC6 }}
+
+      - name: Smoke test
+        env:
+          RUNTIME: ${{ needs.check.outputs.runtime }}
+        run: |
+          for i in $(seq 1 30); do
+            V=$(curl -fsS "$PUBLIC_URL/api/version" || true)
+            if echo "$V" | grep -q "\"commit\":\"${GITHUB_SHA:0:7}\""; then
+              echo "$V"
+              curl -fsS "$PUBLIC_URL/api/health"
+              CODE=$(curl -s -o /dev/null -w '%{http_code}' -H 'expo-platform: android' -H "expo-runtime-version: $RUNTIME" -H 'expo-protocol-version: 1' "$PUBLIC_URL/api/manifest")
+              echo "manifest status: $CODE"
+              [ "$CODE" = "200" ] && exit 0
+            fi
+            echo "Waiting for new version to go live ($i/30)..."; sleep 10
+          done
+          echo "::error::Deployed site did not report commit ${GITHUB_SHA:0:7} with a manifest for $RUNTIME"
+          exit 1

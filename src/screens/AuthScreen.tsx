@@ -178,7 +178,7 @@ export const AuthScreen: React.FC = () => {
                   setPassword(v);
                   clearError();
                 }}
-                placeholder={isLogin ? '••••••••' : 'Min. 6 characters'}
+                placeholder={isLogin ? '••••••••' : 'Min. 8 characters'}
                 placeholderTextColor={theme.muted}
                 secureTextEntry={!showPass}
                 autoCapitalize="none"
@@ -407,4 +407,3 @@ const styles = StyleSheet.create({
   },
 });
 
-// Final release

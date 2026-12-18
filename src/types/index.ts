@@ -91,4 +91,3 @@ export interface LoanCalculations {
   elapsedMonths: number;
 }
 
-// Final release

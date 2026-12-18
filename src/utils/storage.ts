@@ -1,12 +1,12 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { migrateTx, migrateLoan } from './sampleData';
 
-/** Unified local-first storage for transactions & loans (dual key: user.id + user.email, legacy migration, demo seeding) */
+/** Local-first storage for transactions & loans, keyed by user id (email key read only for legacy data). */
 
 type Kind = 'tx' | 'loans';
 
 const MIGRATE: Record<Kind, (raw: any) => any> = { tx: migrateTx, loans: migrateLoan };
-const KEY = (kind: Kind, id: string) => `fm.${kind === 'tx' ? 'tx' : 'loans'}.${id}`;
+const KEY = (kind: Kind, id: string) => `fm.${kind}.${id}`;
 
 export async function loadCollection(
   kind: Kind,
@@ -17,13 +17,12 @@ export async function loadCollection(
   seedFn?: () => any[],
 ): Promise<any[]> {
   let raw = await AsyncStorage.getItem(KEY(kind, userId)).catch(() => null);
-  if (!raw && email) raw = await AsyncStorage.getItem(KEY(kind, email)).catch(() => null);
-  if (!raw && legacyKey) {
-    raw = await AsyncStorage.getItem(legacyKey).catch(() => null);
+  const legacySource = !raw && email ? KEY(kind, email) : !raw && legacyKey ? legacyKey : null;
+  if (legacySource) {
+    raw = await AsyncStorage.getItem(legacySource).catch(() => null);
     if (raw) {
       await AsyncStorage.setItem(KEY(kind, userId), raw).catch(() => {});
-      if (email) await AsyncStorage.setItem(KEY(kind, email), raw).catch(() => {});
-      await AsyncStorage.removeItem(legacyKey).catch(() => {});
+      await AsyncStorage.removeItem(legacySource).catch(() => {});
     }
   }
 
@@ -37,18 +36,32 @@ export async function loadCollection(
 
   if (list.length === 0 && isDemo && seedFn) {
     list = seedFn();
-    const json = JSON.stringify(list);
-    await AsyncStorage.setItem(KEY(kind, userId), json).catch(() => {});
-    if (email) await AsyncStorage.setItem(KEY(kind, email), json).catch(() => {});
+    await AsyncStorage.setItem(KEY(kind, userId), JSON.stringify(list)).catch(() => {});
   }
   return list;
 }
 
-export async function saveCollection(kind: Kind, userId: string, email: string | undefined, list: any[]): Promise<void> {
+export async function saveCollection(kind: Kind, userId: string, _email: string | undefined, list: any[]): Promise<void> {
   if (!userId) return;
-  const json = JSON.stringify(list);
-  await AsyncStorage.setItem(KEY(kind, userId), json);
-  if (email) await AsyncStorage.setItem(KEY(kind, email), json).catch(() => {});
+  await AsyncStorage.setItem(KEY(kind, userId), JSON.stringify(list));
 }
 
-// Final release
+/** Copy a user's local data to a new user id (offline account upgraded to a cloud account). */
+export async function moveUserData(fromId: string, toId: string): Promise<void> {
+  if (!fromId || !toId || fromId === toId) return;
+  for (const kind of ['tx', 'loans'] as Kind[]) {
+    const raw = await AsyncStorage.getItem(KEY(kind, fromId)).catch(() => null);
+    if (!raw) continue;
+    const existing = await AsyncStorage.getItem(KEY(kind, toId)).catch(() => null);
+    let merged: any[] = [];
+    try {
+      const a = existing ? JSON.parse(existing) : [];
+      const b = JSON.parse(raw).map((x: any) => ({ ...x, synced: false }));
+      const map = new Map<string, any>();
+      [...a, ...b].forEach((x: any) => map.set(x.id, x));
+      merged = Array.from(map.values());
+    } catch { continue; }
+    await AsyncStorage.setItem(KEY(kind, toId), JSON.stringify(merged)).catch(() => {});
+    await AsyncStorage.removeItem(KEY(kind, fromId)).catch(() => {});
+  }
+}

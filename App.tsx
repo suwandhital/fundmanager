@@ -1,9 +1,8 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import { AppState } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, initialWindowMetrics } from 'react-native-safe-area-context';
 import * as SplashScreen from 'expo-splash-screen';
-import * as Updates from 'expo-updates';
 import { ThemeProvider, useTheme } from './src/theme/ThemeContext';
 import { ToastProvider } from './src/context/ToastContext';
 import { AuthProvider, useAuth } from './src/context/AuthContext';
@@ -12,6 +11,8 @@ import { LoanProvider, useLoans } from './src/context/LoanContext';
 import { MobileFrame } from './src/components/layout/MobileFrame';
 import { AuthScreen } from './src/screens/AuthScreen';
 import { MainScreen } from './src/screens/MainScreen';
+import { UpdateBanner } from './src/components/UpdateBanner';
+import { useAppUpdates } from './src/hooks/useAppUpdates';
 
 // Keep native splash screen visible until initial auth, theme, and data states are ready
 SplashScreen.preventAutoHideAsync().catch(() => {});
@@ -36,76 +37,37 @@ const RootApp: React.FC = () => {
     }
   }, [isReady]);
 
-  // ── Automatic Background Sync ─────────────────────────────────────────────
-  // Silently synchronizes data with MongoDB Atlas on launch, interval, and app resume
-  useEffect(() => {
-    if (!user || user.email === 'demo@fund.local') return;
+  const { nativeUpdate, dismissNativeUpdate } = useAppUpdates();
 
-    let isMounted = true;
-    const runAutoSync = async () => {
-      if (!isMounted) return;
-      try {
-        await Promise.allSettled([
-          syncNow(true),
-          syncLoansNow(true),
-        ]);
-      } catch {}
+  // ── Automatic background sync ──────────────────────────────────────────────
+  // On launch, every 60s while the app is in the foreground, and on resume.
+  // Local changes additionally trigger a debounced push from the data layer.
+  const syncRef = useRef({ syncNow, syncLoansNow });
+  useLayoutEffect(() => { syncRef.current = { syncNow, syncLoansNow }; });
+
+  useEffect(() => {
+    if (!user) return;
+    const runAutoSync = () => {
+      const { syncNow: tx, syncLoansNow: loans } = syncRef.current;
+      Promise.allSettled([tx(true), loans(true)]).catch(() => {});
     };
 
-    // 1. Initial sync after app loads
-    const initialTimer = setTimeout(runAutoSync, 2000);
+    let interval: ReturnType<typeof setInterval> | null = null;
+    const start = () => { if (!interval) interval = setInterval(runAutoSync, 60000); };
+    const stop = () => { if (interval) { clearInterval(interval); interval = null; } };
 
-    // 2. Periodic sync every 30 seconds
-    const interval = setInterval(runAutoSync, 30000);
-
-    // 3. Foreground sync when returning to app
+    const initialTimer = setTimeout(runAutoSync, 1500);
+    start();
     const sub = AppState.addEventListener('change', state => {
-      if (state === 'active') {
-        runAutoSync();
-      }
+      if (state === 'active') { runAutoSync(); start(); } else stop();
     });
 
     return () => {
-      isMounted = false;
       clearTimeout(initialTimer);
-      clearInterval(interval);
+      stop();
       sub.remove();
     };
-  }, [user, syncNow, syncLoansNow]);
-
-  // ── Automatic Background Over-The-Air Updates ─────────────────────────────
-  // Silently checks for updates on launch & resume; auto-downloads and reloads
-  useEffect(() => {
-    if (!Updates.isEnabled) return;
-
-    let isMounted = true;
-    let isUpdating = false;
-
-    const checkAndAutoUpdate = async () => {
-      if (!isMounted || isUpdating) return;
-      try {
-        const update = await Updates.checkForUpdateAsync();
-        if (update.isAvailable && isMounted) {
-          isUpdating = true;
-          await Updates.fetchUpdateAsync();
-          await Updates.reloadAsync();
-        }
-      } catch {}
-    };
-
-    const timer = setTimeout(checkAndAutoUpdate, 3000);
-    const sub = AppState.addEventListener('change', state => {
-      if (state === 'active') {
-        checkAndAutoUpdate();
-      }
-    });
-
-    return () => {
-      isMounted = false;
-      clearTimeout(timer);
-      sub.remove();
-    };
-  }, []);
+  }, [user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!isReady) {
     return null;
@@ -114,6 +76,7 @@ const RootApp: React.FC = () => {
   return (
     <MobileFrame>
       <StatusBar style={themeMode === 'dark' ? 'light' : 'dark'} />
+      {nativeUpdate && <UpdateBanner info={nativeUpdate} onDismiss={dismissNativeUpdate} />}
       {!user ? <AuthScreen /> : <MainScreen />}
     </MobileFrame>
   );
@@ -137,4 +100,3 @@ export default function App() {
   );
 }
 
-// Final release

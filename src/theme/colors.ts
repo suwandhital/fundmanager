@@ -62,4 +62,3 @@ export const darkTheme: ThemeColors = {
 };
 
 
-// Final release
