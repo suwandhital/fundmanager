@@ -1,6 +1,6 @@
 import { Transaction, User } from '../types';
 import { uid } from './crypto';
-import { ymd, parseDate, txDatetime } from './formatters';
+import { ymd, parseDate, txDatetime, isValidYmd } from './formatters';
 
 export const DEMO_EMAIL = 'demo@fund.local';
 export const DEMO_PASS = 'demo';
@@ -103,7 +103,8 @@ export const seedDemoTransactions = (): Transaction[] => {
 };
 
 export const migrateTx = (t: any): Transaction => {
-  const date = t.date || ymd(new Date());
+  // Repairs dates mistyped in older versions; the server refuses them, so they never synced.
+  const date = isValidYmd(t.date) ? t.date : ymd(new Date(Number(t.createdAt) || Date.now()));
   const createdAt = t.createdAt || (parseDate(date).getTime() + 12 * 3600000);
   const calculatedTime = txDatetime({ date, createdAt });
   return {
@@ -238,7 +239,7 @@ export const migrateLoan = (l: any): import('../types').Loan => {
     ? l.payments.map((p: any) => ({
         id: p.id || uid(),
         loanId: l.id || '',
-        date: p.date || ymd(new Date()),
+        date: isValidYmd(p.date) ? p.date : ymd(new Date(Number(p.createdAt) || Date.now())),
         amount: Math.max(0, Number(p.amount) || 0),
         type: p.type === 'interest' || p.type === 'principal' || p.type === 'both' ? p.type : 'principal',
         principalPaid: Math.max(0, Number(p.principalPaid) || 0),
@@ -254,8 +255,8 @@ export const migrateLoan = (l: any): import('../types').Loan => {
     person: String(l.person || 'Unknown Contact'),
     phone: l.phone ? String(l.phone) : undefined,
     principal: Math.max(0, Number(l.principal) || 0),
-    startDate: l.startDate || ymd(new Date()),
-    dueDate: l.dueDate || undefined,
+    startDate: isValidYmd(l.startDate) ? l.startDate : ymd(new Date(Number(l.createdAt) || Date.now())),
+    dueDate: isValidYmd(l.dueDate) ? l.dueDate : undefined,
     interestRate: Math.max(0, Number(l.interestRate) || 0),
     interestType: l.interestType === 'monthly' || l.interestType === 'yearly' ? l.interestType : 'none',
     note: String(l.note || ''),

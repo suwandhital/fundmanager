@@ -9,15 +9,17 @@ import {
   TextInput,
   ScrollView,
   Platform,
-  Alert,
   KeyboardAvoidingView,
 } from 'react-native';
 import { useLoans } from '../context/LoanContext';
 import { useTheme } from '../theme/ThemeContext';
-import { useToast } from '../context/ToastContext';
+import { ToastInModal, useToast } from '../context/ToastContext';
+import { sanitizeAmount } from '../utils/crypto';
+import { confirmAction } from '../utils/confirm';
+import { DateField } from './DateField';
 import { Loan, LoanType, InterestType } from '../types';
 import { ymd } from '../utils/formatters';
-import { X, Trash2, Calendar, Percent, Phone, User as UserIcon, FileText } from 'lucide-react-native';
+import { X, Trash2, Percent, Phone, User as UserIcon, FileText } from 'lucide-react-native';
 
 interface LoanSheetProps {
   visible: boolean;
@@ -78,8 +80,8 @@ const LoanSheetForm: React.FC<LoanSheetProps> = ({
       return;
     }
 
-    const numPrincipal = parseFloat(principal);
-    if (!isFinite(numPrincipal) || isNaN(numPrincipal) || numPrincipal <= 0) {
+    const numPrincipal = sanitizeAmount(principal);
+    if (!numPrincipal) {
       toast('Please enter a valid loan amount');
       return;
     }
@@ -123,21 +125,10 @@ const LoanSheetForm: React.FC<LoanSheetProps> = ({
   const handleDelete = () => {
     if (!loanToEdit) return;
 
-    Alert.alert(
-      'Delete Loan Record',
-      `Are you sure you want to delete this loan for ${loanToEdit.person}? This cannot be undone.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            await deleteLoan(loanToEdit.id);
-            onClose();
-          },
-        },
-      ]
-    );
+    confirmAction('Delete this loan?', `The loan for ${loanToEdit.person} and its payments will be removed. This cannot be undone.`, 'Delete', () => {
+      deleteLoan(loanToEdit.id);
+      onClose();
+    });
   };
 
   return (
@@ -147,7 +138,7 @@ const LoanSheetForm: React.FC<LoanSheetProps> = ({
       </TouchableWithoutFeedback>
 
       <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         style={styles.keyboardAvoid}
       >
         <View style={[styles.sheet, { backgroundColor: theme.card }]}>
@@ -165,11 +156,11 @@ const LoanSheetForm: React.FC<LoanSheetProps> = ({
 
             <View style={styles.headerRight}>
               {isEditing && (
-                <TouchableOpacity onPress={handleDelete} style={styles.deleteBtn}>
+                <TouchableOpacity onPress={handleDelete} hitSlop={8} accessibilityRole="button" accessibilityLabel="Delete loan" style={styles.deleteBtn}>
                   <Trash2 size={18} color={theme.expense} strokeWidth={2} />
                 </TouchableOpacity>
               )}
-              <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
+              <TouchableOpacity onPress={onClose} hitSlop={8} accessibilityRole="button" accessibilityLabel="Close" style={styles.closeBtn}>
                 <X size={20} color={theme.muted} strokeWidth={2.2} />
               </TouchableOpacity>
             </View>
@@ -196,7 +187,7 @@ const LoanSheetForm: React.FC<LoanSheetProps> = ({
                   { color: isToPay ? theme.expense : theme.income },
                 ]}
               >
-                {isToPay ? 'SECTION: BORROWED DEBT (TO PAY)' : 'SECTION: LENT MONEY (TO RECEIVE)'}
+                {isToPay ? 'MONEY YOU OWE' : 'MONEY OWED TO YOU'}
               </Text>
             </View>
 
@@ -210,7 +201,7 @@ const LoanSheetForm: React.FC<LoanSheetProps> = ({
                 onChangeText={setPrincipal}
                 placeholder="e.g. 50000"
                 placeholderTextColor={theme.muted}
-                keyboardType="numeric"
+                keyboardType="decimal-pad"
                 style={[
                   styles.amountInput,
                   {
@@ -306,7 +297,7 @@ const LoanSheetForm: React.FC<LoanSheetProps> = ({
                     onChangeText={setInterestRate}
                     placeholder={interestType === 'monthly' ? 'e.g. 1.5' : 'e.g. 11.5'}
                     placeholderTextColor={theme.muted}
-                    keyboardType="numeric"
+                    keyboardType="decimal-pad"
                     style={[styles.textInput, { color: theme.text, fontWeight: '700' }]}
                   />
                   <Text style={[styles.inputSuffix, { color: theme.muted }]}>
@@ -316,34 +307,15 @@ const LoanSheetForm: React.FC<LoanSheetProps> = ({
               </View>
             )}
 
-            {/* Date Inputs: Start Date & Due Date */}
+            {/* Dates */}
             <View style={styles.dateRow}>
               <View style={[styles.inputGroup, { flex: 1, marginRight: 8 }]}>
-                <Text style={[styles.label, { color: theme.muted }]}>Date Taken / Lent *</Text>
-                <View style={[styles.iconInputWrap, { backgroundColor: theme.fieldBg, borderColor: theme.line }]}>
-                  <Calendar size={15} color={theme.muted} strokeWidth={2} style={styles.inputIcon} />
-                  <TextInput
-                    value={startDate}
-                    onChangeText={setStartDate}
-                    placeholder="YYYY-MM-DD"
-                    placeholderTextColor={theme.muted}
-                    style={[styles.textInput, { color: theme.text }]}
-                  />
-                </View>
+                <Text style={[styles.label, { color: theme.muted }]}>{isToPay ? 'Borrowed on' : 'Lent on'}</Text>
+                <DateField label="Start date" value={startDate} onChange={setStartDate} max={ymd(new Date())} />
               </View>
-
               <View style={[styles.inputGroup, { flex: 1 }]}>
-                <Text style={[styles.label, { color: theme.muted }]}>Due Date (Optional)</Text>
-                <View style={[styles.iconInputWrap, { backgroundColor: theme.fieldBg, borderColor: theme.line }]}>
-                  <Calendar size={15} color={theme.muted} strokeWidth={2} style={styles.inputIcon} />
-                  <TextInput
-                    value={dueDate}
-                    onChangeText={setDueDate}
-                    placeholder="YYYY-MM-DD"
-                    placeholderTextColor={theme.muted}
-                    style={[styles.textInput, { color: theme.text }]}
-                  />
-                </View>
+                <Text style={[styles.label, { color: theme.muted }]}>Due (optional)</Text>
+                <DateField label="Due date" value={dueDate} onChange={setDueDate} min={startDate} placeholder="No due date" clearable />
               </View>
             </View>
 
@@ -369,7 +341,7 @@ const LoanSheetForm: React.FC<LoanSheetProps> = ({
               disabled={isSubmitting}
               activeOpacity={0.88}
             >
-              <Text style={styles.saveBtnText}>
+              <Text style={[styles.saveBtnText, { color: theme.onSignal }]}>
                 {isSubmitting
                   ? 'Saving...'
                   : isEditing
@@ -384,6 +356,7 @@ const LoanSheetForm: React.FC<LoanSheetProps> = ({
           </ScrollView>
         </View>
       </KeyboardAvoidingView>
+      <ToastInModal />
     </Modal>
   );
 };
@@ -513,7 +486,6 @@ const styles = StyleSheet.create({
   saveBtnText: {
     fontSize: 15,
     fontWeight: '700',
-    color: '#ffffff',
-  },
+      },
 });
 

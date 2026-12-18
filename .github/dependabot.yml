@@ -1,0 +1,15 @@
+# Weekly pull requests for security and version updates.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /server
+    schedule: { interval: weekly }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+  # App packages must stay on versions matched to the Expo SDK (`npx expo install --fix`),
+  # so only security updates are proposed for them.
+  - package-ecosystem: npm
+    directory: /
+    schedule: { interval: weekly }
+    open-pull-requests-limit: 0

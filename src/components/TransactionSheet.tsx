@@ -9,12 +9,14 @@ import {
   TextInput,
   ScrollView,
   Platform,
-  Alert,
   KeyboardAvoidingView,
 } from 'react-native';
 import { useTransactions } from '../context/TransactionContext';
 import { useTheme } from '../theme/ThemeContext';
-import { useToast } from '../context/ToastContext';
+import { ToastInModal, useToast } from '../context/ToastContext';
+import { sanitizeAmount } from '../utils/crypto';
+import { confirmAction } from '../utils/confirm';
+import { DateField } from './DateField';
 import { Transaction, TransactionType } from '../types';
 import { CATEGORIES, ymd, fmtTime } from '../utils/formatters';
 import { X, Trash2 } from 'lucide-react-native';
@@ -87,7 +89,7 @@ const TransactionSheetForm: React.FC<TransactionSheetProps> = ({
   const handleSave = async () => {
     if (isSubmitting) return;
 
-    if (!amount || parseFloat(amount) <= 0 || isNaN(parseFloat(amount))) {
+    if (!sanitizeAmount(amount)) {
       toast('Enter a valid amount');
       return;
     }
@@ -120,20 +122,7 @@ const TransactionSheetForm: React.FC<TransactionSheetProps> = ({
       onClose();
     };
 
-    if (Platform.OS === 'web') {
-      if (window.confirm('Delete this transaction?')) {
-        confirmDelete();
-      }
-    } else {
-      Alert.alert(
-        'Delete Transaction',
-        'Are you sure you want to delete this transaction?',
-        [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Delete', style: 'destructive', onPress: confirmDelete },
-        ]
-      );
-    }
+    confirmAction('Delete transaction?', 'This cannot be undone.', 'Delete', confirmDelete);
   };
 
   const recordedTimeHint = isEditing
@@ -167,6 +156,8 @@ const TransactionSheetForm: React.FC<TransactionSheetProps> = ({
                     style={[styles.closeBtn, { backgroundColor: theme.card, borderColor: theme.line }]}
                     onPress={onClose}
                     activeOpacity={0.7}
+                    accessibilityRole="button"
+                    accessibilityLabel="Close"
                   >
                     <X size={16} color={theme.text} strokeWidth={2.2} />
                   </TouchableOpacity>
@@ -191,7 +182,7 @@ const TransactionSheetForm: React.FC<TransactionSheetProps> = ({
                     <Text
                       style={[
                         styles.toggleBtnText,
-                        { color: isIncome ? '#FFFFFF' : theme.muted },
+                        { color: isIncome ? theme.onSignal : theme.muted },
                       ]}
                     >
                       Income
@@ -209,7 +200,7 @@ const TransactionSheetForm: React.FC<TransactionSheetProps> = ({
                     <Text
                       style={[
                         styles.toggleBtnText,
-                        { color: !isIncome ? '#FFFFFF' : theme.muted },
+                        { color: !isIncome ? theme.onSignal : theme.muted },
                       ]}
                     >
                       Expense
@@ -233,7 +224,9 @@ const TransactionSheetForm: React.FC<TransactionSheetProps> = ({
                     onChangeText={setAmount}
                     placeholder="0.00"
                     placeholderTextColor={theme.muted}
-                    keyboardType="numeric"
+                    keyboardType="decimal-pad"
+                    accessibilityLabel="Amount in rupees"
+                    maxLength={18}
                     style={[styles.amountInput, { color: activeColor }]}
                     autoFocus={!isEditing}
                   />
@@ -302,41 +295,7 @@ const TransactionSheetForm: React.FC<TransactionSheetProps> = ({
                     <Text style={[styles.fieldLabel, { color: theme.muted }]}>Date</Text>
                     <Text style={[styles.timeHint, { color: theme.muted }]}>{recordedTimeHint}</Text>
                   </View>
-                  {Platform.OS === 'web' ? (
-                    <input
-                      type="date"
-                      value={date}
-                      onChange={e => setDate((e.target as HTMLInputElement).value)}
-                      style={{
-                        height: 42,
-                        borderRadius: 0,
-                        border: `1px solid ${theme.line}`,
-                        backgroundColor: theme.fieldBg,
-                        color: theme.text,
-                        fontSize: 14,
-                        paddingLeft: 13,
-                        paddingRight: 13,
-                        outline: 'none',
-                        width: '100%',
-                        boxSizing: 'border-box',
-                      } as React.CSSProperties}
-                    />
-                  ) : (
-                    <TextInput
-                      value={date}
-                      onChangeText={setDate}
-                      placeholder="YYYY-MM-DD"
-                      placeholderTextColor={theme.muted}
-                      style={[
-                        styles.field,
-                        {
-                          backgroundColor: theme.fieldBg,
-                          borderColor: theme.line,
-                          color: theme.text,
-                        },
-                      ]}
-                    />
-                  )}
+                  <DateField label="Date" value={date} onChange={setDate} />
                 </View>
 
                 {/* Actions */}
@@ -383,6 +342,7 @@ const TransactionSheetForm: React.FC<TransactionSheetProps> = ({
         </View>
       </TouchableWithoutFeedback>
     </KeyboardAvoidingView>
+    <ToastInModal />
   </Modal>
 );
 };

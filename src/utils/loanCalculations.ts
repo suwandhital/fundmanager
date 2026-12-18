@@ -23,6 +23,12 @@ export function diffDays(from: Date, to: Date): number {
  * using timeline-segmented interest accrual.
  */
 export function calculateLoanDetails(loan: Loan, asOfDate: Date = new Date()): LoanCalculations {
+  const details = calculate(loan, asOfDate);
+  // A loan marked settled is closed: nothing is owed and interest no longer counts.
+  return loan.status === 'settled' ? { ...details, unpaidInterest: 0, totalOutstanding: 0 } : details;
+}
+
+function calculate(loan: Loan, asOfDate: Date): LoanCalculations {
   const principal = Number(loan.principal) || 0;
   const rate = Number(loan.interestRate) || 0;
   const type = loan.interestType || 'none';

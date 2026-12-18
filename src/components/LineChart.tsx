@@ -21,7 +21,7 @@ import Svg, {
 import { useTransactions } from '../context/TransactionContext';
 import { useTheme } from '../theme/ThemeContext';
 import { Period } from '../types';
-import { fmtYAxis, ymd, pad2 } from '../utils/formatters';
+import { PERIOD_LABELS, fmtYAxis, money, ymd, pad2 } from '../utils/formatters';
 
 // ─── Date range helpers ───────────────────────────────────────────────────────
 
@@ -257,6 +257,8 @@ export const LineChart: React.FC = () => {
 
       {/* SVG chart — raw responder for drag filter */}
       <View
+        accessible
+        accessibilityLabel={`Chart: income ${money(periodData.totalIncome)}, expense ${money(periodData.totalExpense)}. Drag across it to filter by date.`}
         onLayout={onLayout}
         style={styles.chartWrapper}
         onStartShouldSetResponder={() => true}
@@ -334,7 +336,7 @@ export const LineChart: React.FC = () => {
           )}
 
           {/* Live drag selection */}
-          {selBox && selBox.x2 - selBox.x1 > 2 && (
+          {selBox && Math.abs(selBox.x2 - selBox.x1) > 2 && (
             <Rect
               x={Math.min(selBox.x1, selBox.x2)}
               y={padT}
@@ -346,6 +348,11 @@ export const LineChart: React.FC = () => {
             />
           )}
         </Svg>
+        {!periodData.totalIncome && !periodData.totalExpense && (
+          <View pointerEvents="none" style={styles.empty}>
+            <Text style={[styles.emptyText, { color: theme.muted, backgroundColor: theme.card }]}>Nothing recorded for {PERIOD_LABELS[period].toLowerCase()}</Text>
+          </View>
+        )}
       </View>
     </View>
   );
@@ -423,6 +430,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  empty: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center' },
+  emptyText: { fontSize: 12.5, paddingHorizontal: 8, paddingVertical: 2 },
   chartWrapper: {
     width: '100%',
   },

@@ -1,10 +1,11 @@
-import React, { createContext, useContext, useState, useMemo, useCallback, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useMemo, useCallback, useEffect, useDeferredValue, ReactNode } from 'react';
+import { AppState } from 'react-native';
 import { Transaction, Period, TypeFilter, PeriodData, PeriodBucket, BackupData } from '../types';
 import { useAuth } from './AuthContext';
 import { apiFetchWithTimeout } from '../utils/api';
 import { useToast } from './ToastContext';
 import { uid, sanitizeAmount, sanitizeString } from '../utils/crypto';
-import { ymd, txDatetime, fmtDate, fmtTime } from '../utils/formatters';
+import { ymd, parseDate, isValidYmd, txDatetime, fmtDate, fmtTime } from '../utils/formatters';
 import { seedDemoTransactions, migrateTx } from '../utils/sampleData';
 import { useSyncedCollection, SyncOutcome } from '../hooks/useSyncedCollection';
 
@@ -38,6 +39,18 @@ interface TransactionContextType {
   emailStatement: (customEmail?: string) => Promise<{ success: boolean; previewUrl?: string; message?: string; error?: string }>;
 }
 
+/** Formatting dates is slow, so each record's searchable text is built once per day ("Today" changes). */
+let searchCache = { day: '', text: new WeakMap<Transaction, string>() };
+function searchText(t: Transaction, day: string): string {
+  if (searchCache.day !== day) searchCache = { day, text: new WeakMap() };
+  let text = searchCache.text.get(t);
+  if (text === undefined) {
+    text = [t.note || '', t.category, String(t.amount), t.date, fmtDate(t.date), fmtTime(t.createdAt)].join(' ').toLowerCase();
+    searchCache.text.set(t, text);
+  }
+  return text;
+}
+
 const TransactionContext = createContext<TransactionContextType | undefined>(undefined);
 
 export const TransactionProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
@@ -50,9 +63,17 @@ export const TransactionProvider: React.FC<{ children: ReactNode }> = ({ childre
 
   const [period, setPeriod] = useState<Period>('day');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search); // keeps typing smooth with thousands of records
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
+
+  // Re-evaluates "today" when the app is reopened on a later day.
+  const [today, setToday] = useState(() => ymd(new Date()));
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', state => { if (state === 'active') setToday(ymd(new Date())); });
+    return () => sub.remove();
+  }, []);
 
   // ── Computed ────────────────────────────────────────────────────────────────
   const balance = useMemo(() => {
@@ -64,8 +85,8 @@ export const TransactionProvider: React.FC<{ children: ReactNode }> = ({ childre
   const unsyncedCount = useMemo(() => transactions.filter(t => !t.synced).length, [transactions]);
 
   const periodData = useMemo<PeriodData>(() => {
-    const now = new Date();
-    const y = now.getFullYear(), m = now.getMonth(), todayYmd = ymd(now);
+    const now = parseDate(today);
+    const y = now.getFullYear(), m = now.getMonth(), todayYmd = today;
     let buckets: PeriodBucket[] = [];
 
     if (period === 'day') {
@@ -90,29 +111,29 @@ export const TransactionProvider: React.FC<{ children: ReactNode }> = ({ childre
     let totalIncome = 0, totalExpense = 0;
     for (const b of buckets) { totalIncome += b.income; totalExpense += b.expense; }
     return { buckets, totalIncome, totalExpense };
-  }, [transactions, period]);
+  }, [transactions, period, today]);
 
   const filteredTransactions = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     const out: Transaction[] = [];
     for (const t of transactions) {
       if (typeFilter !== 'all' && t.type !== typeFilter) continue;
       if (fromDate && t.date < fromDate) continue;
       if (toDate && t.date > toDate) continue;
       if (q) {
-        const hay = [t.note || '', t.category, String(t.amount), t.date, fmtDate(t.date), fmtTime(t.createdAt)].join(' ').toLowerCase();
-        if (!hay.includes(q)) continue;
+        if (!searchText(t, today).includes(q)) continue;
       }
       out.push(t);
     }
-    return out.sort((a, b) => b.time - a.time);
-  }, [transactions, search, typeFilter, fromDate, toDate]);
+    return out; // the collection is already sorted by time
+  }, [transactions, deferredSearch, typeFilter, fromDate, toDate, today]);
 
   // ── CRUD ────────────────────────────────────────────────────────────────────
   const saveTransaction = useCallback(async (input: { id?: string | null; type: 'income' | 'expense'; amount: number | string; note: string; category: string; date: string }) => {
     const cleanAmount = sanitizeAmount(input.amount);
     if (!cleanAmount) return { success: false, error: 'Enter a valid amount' };
 
+    if (input.date && !isValidYmd(input.date)) return { success: false, error: 'Pick a valid date' };
     const cleanDate = input.date || ymd(new Date());
     const cleanNote = sanitizeString(input.note, 60);
     const cleanCat = sanitizeString(input.category || (input.type === 'income' ? 'Salary' : 'Other'), 40);
@@ -205,13 +226,14 @@ export const TransactionProvider: React.FC<{ children: ReactNode }> = ({ childre
     finally { setIsExporting(false); }
   }, [user, filteredTransactions, typeFilter, search, fromDate, toDate, toast]);
 
+  const value = useMemo(() => ({
+    transactions, filteredTransactions, isLoading, isSyncing, unsyncedCount, period, search, typeFilter, fromDate, toDate, periodData, balance, setPeriod, setSearch, setTypeFilter, setFromDate, setToDate, clearDates, saveTransaction, deleteTransaction, syncNow, reloadSampleData, clearAllData, exportBackup, importBackup, isExporting, emailStatement,
+  }), [
+    transactions, filteredTransactions, isLoading, isSyncing, unsyncedCount, period, search, typeFilter, fromDate, toDate, periodData, balance, setPeriod, setSearch, setTypeFilter, setFromDate, setToDate, clearDates, saveTransaction, deleteTransaction, syncNow, reloadSampleData, clearAllData, exportBackup, importBackup, isExporting, emailStatement,
+  ]);
+
   return (
-    <TransactionContext.Provider value={{
-      transactions, filteredTransactions, isLoading, isSyncing, unsyncedCount, period, search, typeFilter,
-      fromDate, toDate, periodData, balance, setPeriod, setSearch, setTypeFilter, setFromDate, setToDate, clearDates,
-      saveTransaction, deleteTransaction, syncNow, reloadSampleData, clearAllData, exportBackup, importBackup,
-      isExporting, emailStatement,
-    }}>
+    <TransactionContext.Provider value={value}>
       {children}
     </TransactionContext.Provider>
   );

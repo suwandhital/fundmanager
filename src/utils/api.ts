@@ -1,5 +1,9 @@
 import { Platform } from 'react-native';
 import { secureGet } from './secureStorage';
+import { uid } from './crypto';
+
+/** Identifies this running app, so the server does not echo our own changes back to us. */
+export const CLIENT_ID = uid();
 
 export const KEY_SESSION = 'fm.session.active.v7';
 
@@ -7,7 +11,7 @@ const DEFAULT_API_URL = 'https://fundmanager-api-aphxbabxdvd2g5a0.uaenorth-01.az
 /** Tokens older app versions stored for offline-only sessions. Never sent to the server. */
 const PLACEHOLDER_TOKENS = new Set(['local_token', 'bio_offline_token']);
 /** Endpoints where a 401 means "wrong credentials", not "session expired". */
-const CREDENTIAL_ENDPOINTS = ['/api/auth/login', '/api/auth/register', '/api/auth/biometric/login'];
+const CREDENTIAL_ENDPOINTS = ['/api/auth/login', '/api/auth/register', '/api/auth/biometric/login', '/api/auth/logout', '/api/auth/password/reset'];
 
 export function getApiBase(): string {
   const env = process.env.EXPO_PUBLIC_API_URL?.replace(/\/$/, '');
@@ -69,7 +73,7 @@ export async function apiFetch<T>(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const headers: Record<string, string> = { Accept: 'application/json' };
+    const headers: Record<string, string> = { Accept: 'application/json', 'X-Client-Id': CLIENT_ID };
     if (body) headers['Content-Type'] = 'application/json';
     const token = auth ? await getSessionToken() : null;
     if (token) headers.Authorization = `Bearer ${token}`;

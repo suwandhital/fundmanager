@@ -1,5 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef } from 'react';
-import { AppState } from 'react-native';
+import React, { useEffect } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, initialWindowMetrics } from 'react-native-safe-area-context';
 import * as SplashScreen from 'expo-splash-screen';
@@ -10,15 +9,17 @@ import { TransactionProvider, useTransactions } from './src/context/TransactionC
 import { LoanProvider, useLoans } from './src/context/LoanContext';
 import { MobileFrame } from './src/components/layout/MobileFrame';
 import { AuthScreen } from './src/screens/AuthScreen';
+import { LockScreen } from './src/screens/LockScreen';
 import { MainScreen } from './src/screens/MainScreen';
 import { UpdateBanner } from './src/components/UpdateBanner';
+import { useLiveSync } from './src/hooks/useLiveSync';
 import { useAppUpdates } from './src/hooks/useAppUpdates';
 
 // Keep native splash screen visible until initial auth, theme, and data states are ready
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
 const RootApp: React.FC = () => {
-  const { user, isLoading: isAuthLoading } = useAuth();
+  const { user, isLocked, isLoading: isAuthLoading } = useAuth();
   const { themeMode, isThemeLoaded } = useTheme();
   const { isLoading: isTxLoading, syncNow } = useTransactions();
   const { syncLoansNow } = useLoans();
@@ -39,35 +40,7 @@ const RootApp: React.FC = () => {
 
   const { nativeUpdate, dismissNativeUpdate } = useAppUpdates();
 
-  // ── Automatic background sync ──────────────────────────────────────────────
-  // On launch, every 60s while the app is in the foreground, and on resume.
-  // Local changes additionally trigger a debounced push from the data layer.
-  const syncRef = useRef({ syncNow, syncLoansNow });
-  useLayoutEffect(() => { syncRef.current = { syncNow, syncLoansNow }; });
-
-  useEffect(() => {
-    if (!user) return;
-    const runAutoSync = () => {
-      const { syncNow: tx, syncLoansNow: loans } = syncRef.current;
-      Promise.allSettled([tx(true), loans(true)]).catch(() => {});
-    };
-
-    let interval: ReturnType<typeof setInterval> | null = null;
-    const start = () => { if (!interval) interval = setInterval(runAutoSync, 60000); };
-    const stop = () => { if (interval) { clearInterval(interval); interval = null; } };
-
-    const initialTimer = setTimeout(runAutoSync, 1500);
-    start();
-    const sub = AppState.addEventListener('change', state => {
-      if (state === 'active') { runAutoSync(); start(); } else stop();
-    });
-
-    return () => {
-      clearTimeout(initialTimer);
-      stop();
-      sub.remove();
-    };
-  }, [user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useLiveSync(!!user, { tx: () => { syncNow(true); }, loans: () => { syncLoansNow(true); } });
 
   if (!isReady) {
     return null;
@@ -77,7 +50,7 @@ const RootApp: React.FC = () => {
     <MobileFrame>
       <StatusBar style={themeMode === 'dark' ? 'light' : 'dark'} />
       {nativeUpdate && <UpdateBanner info={nativeUpdate} onDismiss={dismissNativeUpdate} />}
-      {!user ? <AuthScreen /> : <MainScreen />}
+      {!user ? <AuthScreen /> : isLocked ? <LockScreen /> : <MainScreen />}
     </MobileFrame>
   );
 };

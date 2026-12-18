@@ -113,8 +113,4 @@ function assetHandler(req, res) {
   });
 }
 
-function availableRuntimes() {
-  return [...releases.keys()];
-}
-
-module.exports = { loadReleases, manifestHandler, assetHandler, availableRuntimes };
+module.exports = { loadReleases, manifestHandler, assetHandler };

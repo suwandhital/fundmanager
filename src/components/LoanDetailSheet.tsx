@@ -9,13 +9,15 @@ import {
   TextInput,
   ScrollView,
   Platform,
-  Alert,
   KeyboardAvoidingView,
 } from 'react-native';
 import { Loan, LoanPayment, PaymentType } from '../types';
 import { useLoans } from '../context/LoanContext';
 import { useTheme } from '../theme/ThemeContext';
-import { useToast } from '../context/ToastContext';
+import { ToastInModal, useToast } from '../context/ToastContext';
+import { sanitizeAmount } from '../utils/crypto';
+import { confirmAction } from '../utils/confirm';
+import { DateField } from './DateField';
 import { money, fmtDate, ymd } from '../utils/formatters';
 import { calculateLoanDetails } from '../utils/loanCalculations';
 import {
@@ -86,8 +88,8 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
       : 100;
 
   const handleRecordPayment = async () => {
-    const numAmt = parseFloat(payAmount);
-    if (!isFinite(numAmt) || isNaN(numAmt) || numAmt <= 0) {
+    const numAmt = sanitizeAmount(payAmount);
+    if (!numAmt) {
       toast('Please enter a valid payment amount');
       return;
     }
@@ -116,20 +118,9 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
   };
 
   const handleDeletePayment = (payment: LoanPayment) => {
-    Alert.alert(
-      'Remove Repayment Record',
-      `Delete payment of ${money(payment.amount)} made on ${fmtDate(payment.date)}?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            await deletePayment(loan.id, payment.id);
-          },
-        },
-      ]
-    );
+    confirmAction('Remove this payment?', `${money(payment.amount)} paid on ${fmtDate(payment.date)} will be removed from the history.`, 'Remove', () => {
+      deletePayment(loan.id, payment.id);
+    });
   };
 
   const handleToggleSettled = async () => {
@@ -137,21 +128,11 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
   };
 
   const handleDeleteLoan = () => {
-    Alert.alert(
-      'Delete Loan',
-      `Permanently delete this loan for ${loan.person} and its ${loan.payments?.length || 0} repayment records?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            await deleteLoan(loan.id);
-            onClose();
-          },
-        },
-      ]
-    );
+    const n = loan.payments?.length || 0;
+    confirmAction('Delete this loan?', `The loan for ${loan.person}${n ? ` and its ${n} payment${n === 1 ? '' : 's'}` : ''} will be removed. This cannot be undone.`, 'Delete', () => {
+      deleteLoan(loan.id);
+      onClose();
+    });
   };
 
   return (
@@ -161,7 +142,7 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
       </TouchableWithoutFeedback>
 
       <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         style={styles.keyboardAvoid}
       >
         <View style={[styles.sheet, { backgroundColor: theme.card }]}>
@@ -192,6 +173,11 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
                   </Text>
                 </View>
 
+                {loan.dueDate && !isSettled ? (
+                  <Text style={[styles.phoneText, { color: loan.dueDate < ymd(new Date()) ? theme.expense : theme.muted }]}>
+                    {loan.dueDate < ymd(new Date()) ? 'Overdue since' : 'Due'} {fmtDate(loan.dueDate)}
+                  </Text>
+                ) : null}
                 {loan.phone ? (
                   <View style={styles.phoneWrap}>
                     <Phone size={11} color={theme.muted} strokeWidth={2} style={{ marginRight: 3 }} />
@@ -208,10 +194,13 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
                   onEditLoan(loan);
                 }}
                 style={styles.iconBtn}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Edit loan"
               >
                 <Edit2 size={17} color={theme.accent} strokeWidth={2.2} />
               </TouchableOpacity>
-              <TouchableOpacity onPress={onClose} style={styles.iconBtn}>
+              <TouchableOpacity onPress={onClose} style={styles.iconBtn} hitSlop={8} accessibilityRole="button" accessibilityLabel="Close">
                 <X size={20} color={theme.muted} strokeWidth={2.2} />
               </TouchableOpacity>
             </View>
@@ -257,7 +246,7 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
                       { color: isSettled ? '#10b981' : '#94a3b8' },
                     ]}
                   >
-                    {isSettled ? 'Settled ✓' : 'Mark Settled'}
+                    {isSettled ? 'Reopen' : 'Mark settled'}
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -324,7 +313,7 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
                 <View style={styles.matrixCol}>
                   <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                     <Clock size={11} color="#f59e0b" strokeWidth={2} style={{ marginRight: 3 }} />
-                    <Text style={[styles.matrixLabel, { color: '#f59e0b' }]}>Counting Interest</Text>
+                    <Text style={[styles.matrixLabel, { color: '#f59e0b' }]}>Unpaid interest</Text>
                   </View>
                   <Text style={[styles.matrixVal, { color: '#f59e0b', fontWeight: '700' }]}>
                     +{money(details.unpaidInterest)}
@@ -341,7 +330,7 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
                 <View style={styles.matrixDivider} />
 
                 <View style={styles.matrixCol}>
-                  <Text style={[styles.matrixLabel, { color: theme.muted }]}>Elapsed Duration</Text>
+                  <Text style={[styles.matrixLabel, { color: theme.muted }]}>Running for</Text>
                   <Text style={[styles.matrixVal, { color: theme.text }]}>
                     {details.elapsedDays} days ({details.elapsedMonths} mo)
                   </Text>
@@ -364,8 +353,8 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
                   onPress={() => setShowAddPayment(prev => !prev)}
                   activeOpacity={0.85}
                 >
-                  <Plus size={14} color="#ffffff" strokeWidth={2.4} style={{ marginRight: 4 }} />
-                  <Text style={styles.addPaymentBtnText}>Record Payment</Text>
+                  <Plus size={14} color={theme.onSignal} strokeWidth={2.4} style={{ marginRight: 4 }} />
+                  <Text style={[styles.addPaymentBtnText, { color: theme.onSignal }]}>Record Payment</Text>
                 </TouchableOpacity>
               </View>
 
@@ -389,7 +378,7 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
                       onChangeText={setPayAmount}
                       placeholder="e.g. 10000"
                       placeholderTextColor={theme.muted}
-                      keyboardType="numeric"
+                      keyboardType="decimal-pad"
                       style={[
                         styles.formInput,
                         {
@@ -446,19 +435,10 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
                   <View style={styles.formRow}>
                     <View style={[styles.formGroup, { flex: 1, marginRight: 8 }]}>
                       <Text style={[styles.formLabel, { color: theme.muted }]}>Date</Text>
-                      <TextInput
-                        value={payDate}
-                        onChangeText={setPayDate}
-                        placeholder="YYYY-MM-DD"
-                        placeholderTextColor={theme.muted}
-                        style={[
-                          styles.formInput,
-                          { backgroundColor: theme.card, borderColor: theme.line, color: theme.text },
-                        ]}
-                      />
+                      <DateField label="Payment date" value={payDate} onChange={setPayDate} min={loan.startDate} max={ymd(new Date())} />
                     </View>
 
-                    <View style={[styles.formGroup, { flex: 1.5 }]}>
+                    <View style={[styles.formGroup, { flex: 1 }]}>
                       <Text style={[styles.formLabel, { color: theme.muted }]}>Note / Mode</Text>
                       <TextInput
                         value={payNote}
@@ -490,7 +470,7 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
                       onPress={handleRecordPayment}
                       disabled={isSubmitting}
                     >
-                      <Text style={styles.submitPaymentBtnText}>
+                      <Text style={[styles.submitPaymentBtnText, { color: theme.onSignal }]}>
                         {isSubmitting ? 'Recording...' : 'Confirm Repayment'}
                       </Text>
                     </TouchableOpacity>
@@ -558,7 +538,9 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
                       <TouchableOpacity
                         onPress={() => handleDeletePayment(p)}
                         style={styles.delPayBtn}
-                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                        hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Remove payment of ${money(p.amount)}`}
                       >
                         <Trash2 size={15} color={theme.muted} strokeWidth={1.8} />
                       </TouchableOpacity>
@@ -582,6 +564,7 @@ const LoanDetailSheetContent: React.FC<LoanDetailSheetProps> = ({
           </ScrollView>
         </View>
       </KeyboardAvoidingView>
+      <ToastInModal />
     </Modal>
   );
 };

@@ -33,6 +33,23 @@ Installed apps check for OTA updates at launch and on resume, download in the ba
 
 **Required GitHub secrets:** `AZUREAPPSERVICE_PUBLISHPROFILE_…` (existing), `EXPO_UPDATES_PRIVATE_KEY`, `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`. Keep `keys/` (git-ignored) backed up somewhere safe: losing the keystore means users must reinstall to update.
 
+## Live sync
+
+The app holds a WebSocket to `/api/live` while it is open. The server only sends "something changed" hints; data always travels through the normal authenticated sync, with polling as a fallback. Connections are tracked in memory, so run a single App Service instance, or add a shared message bus before scaling out.
+
+## Security
+
+- **API:** limits per network, account and user; per-account throttling of password guessing; bounded request sizes, storage and email; sessions revocable by logout or password change. See `server/security.js`.
+- **Website:** a single download page with no JavaScript; the Content-Security-Policy blocks all scripts. Styles belong in `server/public/site.css`.
+- **App:** credentials only in the Android Keystore / iOS Keychain, lock screen when biometrics are enabled, slowed offline password guessing, signed updates, allow-listed links.
+- **Email:** addresses are verified with one-time codes before statements can be sent; passwords can be reset the same way. Both need the `SMTP_*` settings.
+- **Tests:** `server/test/attacks.test.js` attacks the real server on every release; a failure blocks the deploy.
+
+```bash
+docker run --rm -p 127.0.0.1:27017:27017 mongo:7
+cd server && TEST_MONGO_URI=mongodb://127.0.0.1:27017 npm test
+```
+
 ## Development
 
 ```bash

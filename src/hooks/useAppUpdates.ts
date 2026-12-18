@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { AppState, Platform } from 'react-native';
 import * as Updates from 'expo-updates';
 import { apiFetch } from '../utils/api';
+import { isTrustedUrl } from '../utils/safeLink';
 
 /**
  * Keeps the app current with zero user effort:
@@ -75,7 +76,7 @@ export function useAppUpdates() {
     let alive = true;
     apiFetch<{ runtimeVersion?: string | null; apkUrl?: string; appVersion?: string }>('/api/version', { auth: false, timeoutMs: 10000 })
       .then(({ data }) => {
-        if (!alive || !data?.runtimeVersion || !data.apkUrl) return;
+        if (!alive || !data?.runtimeVersion || !isTrustedUrl(data.apkUrl)) return;
         if (data.runtimeVersion !== Updates.runtimeVersion) setNativeUpdate({ apkUrl: data.apkUrl, appVersion: data.appVersion });
       })
       .catch(() => {});

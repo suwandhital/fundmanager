@@ -1,18 +1,56 @@
 import React, { useState } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, FlatList, Modal, TextInput, ActivityIndicator, Linking } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, FlatList, Modal, TextInput, ActivityIndicator, RefreshControl, KeyboardAvoidingView, Platform } from 'react-native';
+import { openTrustedUrl } from '../utils/safeLink';
 import { useTransactions } from '../context/TransactionContext';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../theme/ThemeContext';
 import { Transaction } from '../types';
-import { num, fmtDate, fmtTime } from '../utils/formatters';
-import { Mail, Send, X, ArrowUpRight } from 'lucide-react-native';
+import { ThemeColors } from '../theme/colors';
+import { ToastInModal } from '../context/ToastContext';
+import { num, fmtDate, fmtTime, hexToRgba } from '../utils/formatters';
+import { Mail, Send, X, ArrowUp, ArrowDown, ArrowUpRight } from 'lucide-react-native';
 
 interface TransactionListProps {
+  /** Scrolls away with the list, so the list can use the whole screen. */
+  header?: React.ReactElement;
   onSelectTransaction: (tx: Transaction) => void;
 }
 
+const keyOf = (tx: Transaction) => tx.id;
+
+/** Memoised: typing in search or syncing one item must not redraw every row. */
+const TxRow = React.memo(function TxRow({ tx, theme, onPress }: { tx: Transaction; theme: ThemeColors; onPress: (tx: Transaction) => void }) {
+  const isIncome = tx.type === 'income';
+  const color = isIncome ? theme.income : theme.expense;
+  const Arrow = isIncome ? ArrowUp : ArrowDown;
+  return (
+    <TouchableOpacity
+      style={[styles.txRow, { backgroundColor: theme.card, borderColor: theme.line }]}
+      onPress={() => onPress(tx)}
+      activeOpacity={0.7}
+      accessibilityRole="button"
+      accessibilityLabel={`${isIncome ? 'Income' : 'Expense'} ${num(tx.amount)} rupees, ${tx.note || tx.category}, ${fmtDate(tx.date)}`}
+    >
+      <View style={[styles.txIcon, { backgroundColor: hexToRgba(color, 0.13) }]}>
+        <Arrow size={15} color={color} strokeWidth={2.4} />
+      </View>
+      <View style={styles.txMain}>
+        <Text style={[styles.txNote, { color: theme.text }]} numberOfLines={1}>{tx.note || tx.category}</Text>
+        <View style={styles.txMeta}>
+          <Text style={[styles.metaText, { color: theme.muted }]} numberOfLines={1}>
+            {fmtDate(tx.date)} · {fmtTime(tx.time || tx.createdAt)} · {tx.category}
+          </Text>
+          {!tx.synced && <View style={[styles.unsyncedDot, { backgroundColor: theme.accent }]} accessibilityLabel="Waiting to sync" />}
+        </View>
+      </View>
+      <Text style={[styles.txAmount, { color }]}>{isIncome ? '+' : '−'}{num(tx.amount)}</Text>
+    </TouchableOpacity>
+  );
+});
+
 export const TransactionList: React.FC<TransactionListProps> = ({
   onSelectTransaction,
+  header,
 }) => {
   const {
     filteredTransactions,
@@ -23,142 +61,84 @@ export const TransactionList: React.FC<TransactionListProps> = ({
     search,
     fromDate,
     toDate,
+    setSearch,
+    setTypeFilter,
+    clearDates,
+    syncNow,
   } = useTransactions();
   const { user } = useAuth();
   const { theme } = useTheme();
 
+  const [refreshing, setRefreshing] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [recipientEmail, setRecipientEmail] = useState(user?.email || '');
   const [previewLink, setPreviewLink] = useState<string | null>(null);
 
   const countText = `${filteredTransactions.length} ${
-    filteredTransactions.length === 1 ? 'item' : 'items'
+    filteredTransactions.length === 1 ? 'transaction' : 'transactions'
   }`;
 
-  const renderItem = ({ item: tx, index }: { item: Transaction; index: number }) => {
-    const isIncome = tx.type === 'income';
-    const isLast = index === filteredTransactions.length - 1;
-
-    return (
-      <TouchableOpacity
-        style={[
-          styles.txRow,
-          !isLast && [styles.txRowBorder, { borderBottomColor: theme.line }],
-        ]}
-        onPress={() => onSelectTransaction(tx)}
-        activeOpacity={0.7}
-      >
-        {/* Icon */}
-        <View
-          style={[
-            styles.txIcon,
-            {
-              backgroundColor: isIncome
-                ? 'rgba(34,197,94,0.13)'
-                : 'rgba(239,68,68,0.12)',
-            },
-          ]}
-        >
-          <Text
-            style={[
-              styles.arrowIconText,
-              { color: isIncome ? theme.income : theme.expense },
-            ]}
-          >
-            {isIncome ? '↑' : '↓'}
-          </Text>
-        </View>
-
-        {/* Main Details */}
-        <View style={styles.txMain}>
-          <Text style={[styles.txNote, { color: theme.text }]} numberOfLines={1}>
-            {tx.note || tx.category}
-          </Text>
-          <View style={styles.txMeta}>
-            <Text style={[styles.metaText, { color: theme.muted }]}>
-              {fmtDate(tx.date)}
-            </Text>
-            <Text style={[styles.metaSep, { color: theme.muted }]}>·</Text>
-            <Text style={[styles.metaText, { color: theme.muted }]}>
-              {fmtTime(tx.time || tx.createdAt)}
-            </Text>
-            <Text style={[styles.metaSep, { color: theme.muted }]}>·</Text>
-            <Text style={[styles.metaText, { color: theme.muted }]}>
-              {tx.category}
-            </Text>
-            {!tx.synced && (
-              <View style={[styles.unsyncedDot, { backgroundColor: theme.accent }]} />
-            )}
-          </View>
-        </View>
-
-        {/* Amount */}
-        <Text
-          style={[
-            styles.txAmount,
-            { color: isIncome ? theme.income : theme.expense },
-          ]}
-        >
-          {isIncome ? '+' : '−'}
-          {num(tx.amount)}
-        </Text>
-      </TouchableOpacity>
-    );
+  const refresh = async () => {
+    setRefreshing(true);
+    try { await syncNow(); } finally { setRefreshing(false); }
   };
+
+  const filtered = !!search.trim() || typeFilter !== 'all' || !!fromDate || !!toDate;
+  const clearFilters = () => { setSearch(''); setTypeFilter('all'); clearDates(); };
 
   return (
     <View style={styles.container}>
-      {/* Section Head with Item Count & PDF Export Option */}
-      <View style={styles.sectionHead}>
-        <View style={styles.headLeft}>
-          <Text style={[styles.sectionTitle, { color: theme.text }]}>Transactions</Text>
-          <Text style={[styles.countBadge, { color: theme.muted }]}>{countText}</Text>
-        </View>
-
-        {filteredTransactions.length > 0 && (
-          <TouchableOpacity
-            style={[styles.exportBtn, { borderColor: theme.line, backgroundColor: theme.fieldBg }]}
-            onPress={() => {
-              setRecipientEmail(user?.email || '');
-              setPreviewLink(null);
-              setShowExportModal(true);
-            }}
-            activeOpacity={0.75}
-          >
-            <Mail size={12} color={theme.text} strokeWidth={2} />
-            <Text style={[styles.exportBtnText, { color: theme.text }]}>Export PDF</Text>
-          </TouchableOpacity>
-        )}
-      </View>
-
-      {/* List Card */}
-      <View
-        style={[
-          styles.listCard,
-          { backgroundColor: theme.card, borderColor: theme.line },
-        ]}
-      >
-        {filteredTransactions.length === 0 ? (
-          <View style={styles.emptyWrap}>
-            <Text style={[styles.emptyText, { color: theme.muted }]}>
-              {transactions.length === 0
-                ? 'No transactions yet.\nTap + to add your first.'
-                : 'No matching transactions'}
-            </Text>
+      <FlatList
+        data={filteredTransactions}
+        keyExtractor={keyOf}
+        renderItem={({ item }) => <TxRow tx={item} theme={theme} onPress={onSelectTransaction} />}
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.flatListContent}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        initialNumToRender={10}
+        windowSize={9}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} tintColor={theme.muted} colors={[theme.accent]} />}
+        ListHeaderComponent={
+          <View style={styles.headerBlock}>
+            {header}
+            <View style={styles.sectionHead}>
+              <View style={styles.headLeft}>
+                <Text style={[styles.sectionTitle, { color: theme.text }]}>Transactions</Text>
+                <Text style={[styles.countBadge, { color: theme.muted }]}>{countText}</Text>
+              </View>
+              {filteredTransactions.length > 0 && (
+                <TouchableOpacity
+                  style={[styles.exportBtn, { borderColor: theme.line, backgroundColor: theme.fieldBg }]}
+                  onPress={() => {
+                    setRecipientEmail(user?.email || '');
+                    setPreviewLink(null);
+                    setShowExportModal(true);
+                  }}
+                  activeOpacity={0.75}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                >
+                  <Mail size={13} color={theme.text} strokeWidth={2} />
+                  <Text style={[styles.exportBtnText, { color: theme.text }]}>Export PDF</Text>
+                </TouchableOpacity>
+              )}
+            </View>
           </View>
-        ) : (
-          <FlatList
-            data={filteredTransactions}
-            keyExtractor={item => item.id}
-            renderItem={renderItem}
-            showsVerticalScrollIndicator={false}
-            style={styles.flatList}
-            contentContainerStyle={styles.flatListContent}
-            keyboardShouldPersistTaps="handled"
-            removeClippedSubviews
-          />
-        )}
-      </View>
+        }
+        ListEmptyComponent={
+          <View style={[styles.emptyWrap, { backgroundColor: theme.card, borderColor: theme.line }]}>
+            <Text style={[styles.emptyText, { color: theme.muted }]}>
+              {transactions.length === 0 ? 'No transactions yet.\nTap + to add your first.' : 'Nothing matches your filters.'}
+            </Text>
+            {transactions.length > 0 && filtered && (
+              <TouchableOpacity onPress={clearFilters} style={styles.clearBtn} accessibilityRole="button">
+                <Text style={[styles.clearText, { color: theme.accent }]}>Clear filters</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        }
+      />
 
       {/* Email PDF Export Modal — Sharp Boxy Modern Brutalist Design */}
       <Modal
@@ -167,7 +147,7 @@ export const TransactionList: React.FC<TransactionListProps> = ({
         animationType="fade"
         onRequestClose={() => setShowExportModal(false)}
       >
-        <View style={styles.modalOverlay}>
+        <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
           <View style={[styles.exportModalCard, { backgroundColor: theme.card, borderColor: theme.line }]}>
             <View style={styles.modalHeader}>
               <View style={styles.modalTitleRow}>
@@ -180,7 +160,7 @@ export const TransactionList: React.FC<TransactionListProps> = ({
             </View>
 
             <Text style={[styles.modalDesc, { color: theme.muted }]}>
-              A clean tabular PDF statement of {filteredTransactions.length} filtered transactions will be emailed to:
+              A PDF statement of {countText} will be emailed to:
             </Text>
 
             <TextInput
@@ -197,16 +177,16 @@ export const TransactionList: React.FC<TransactionListProps> = ({
             />
 
             <View style={[styles.filterNotice, { backgroundColor: theme.fieldBg, borderColor: theme.line }]}>
-              <Text style={[styles.filterNoticeTitle, { color: theme.muted }]}>APPLIED FILTER PRESERVED</Text>
+              <Text style={[styles.filterNoticeTitle, { color: theme.muted }]}>INCLUDED IN THE STATEMENT</Text>
               <Text style={[styles.filterNoticeText, { color: theme.text }]}>
-                Type: {typeFilter.toUpperCase()} • Search: {search ? `"${search}"` : 'None'} • Range: {fromDate && toDate ? `${fromDate} to ${toDate}` : fromDate ? `From ${fromDate}` : toDate ? `Up to ${toDate}` : 'All Recorded Dates'}
+                {typeFilter === 'all' ? 'Income and expenses' : typeFilter === 'income' ? 'Income only' : 'Expenses only'}{search.trim() ? ` • matching "${search.trim()}"` : ''} • {fromDate && toDate ? `${fromDate} to ${toDate}` : fromDate ? `From ${fromDate}` : toDate ? `Up to ${toDate}` : 'All dates'}
               </Text>
             </View>
 
             {previewLink && (
               <TouchableOpacity
                 style={[styles.previewPill, { borderColor: theme.income }]}
-                onPress={() => Linking.openURL(previewLink)}
+                onPress={() => openTrustedUrl(previewLink)}
               >
                 <Text style={[styles.previewPillText, { color: theme.income }]}>Open Email Preview & Download PDF</Text>
                 <ArrowUpRight size={13} color={theme.income} />
@@ -247,7 +227,8 @@ export const TransactionList: React.FC<TransactionListProps> = ({
               </TouchableOpacity>
             </View>
           </View>
-        </View>
+        </KeyboardAvoidingView>
+        <ToastInModal />
       </Modal>
     </View>
   );
@@ -292,22 +273,11 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     letterSpacing: 0.1,
   },
-  listCard: {
-    flex: 1,
-    borderRadius: 0,
-    overflow: 'hidden',
-    borderWidth: 1,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.04,
-    shadowRadius: 6,
-    elevation: 1,
-  },
-  flatList: {
-    flex: 1,
-  },
+  headerBlock: { gap: 8 },
+  clearBtn: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 16 },
+  clearText: { fontSize: 13.5, fontWeight: '700' },
   flatListContent: {
-    paddingBottom: 72,
+    paddingBottom: 88, // keeps the last row clear of the + button
   },
   txRow: {
     flexDirection: 'row',
@@ -315,9 +285,9 @@ const styles = StyleSheet.create({
     gap: 10,
     paddingVertical: 9,
     paddingHorizontal: 12,
-  },
-  txRowBorder: {
-    borderBottomWidth: 1,
+    minHeight: 56,
+    borderWidth: 1,
+    marginTop: -1, // neighbouring rows share one line
   },
   txIcon: {
     width: 30,
@@ -327,17 +297,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     flexShrink: 0,
   },
-  arrowIconText: {
-    fontSize: 13,
-    fontWeight: '700',
-  },
   txMain: {
     flex: 1,
     minWidth: 0,
   },
   txNote: {
-    fontSize: 13,
-    fontWeight: '550' as any,
+    fontSize: 14,
+    fontWeight: '600',
     letterSpacing: -0.1,
   },
   txMeta: {
@@ -347,11 +313,8 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   metaText: {
-    fontSize: 10.5,
-  },
-  metaSep: {
-    fontSize: 10.5,
-    opacity: 0.5,
+    flexShrink: 1,
+    fontSize: 11.5,
   },
   unsyncedDot: {
     width: 5,
@@ -360,7 +323,7 @@ const styles = StyleSheet.create({
     marginLeft: 2,
   },
   txAmount: {
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: '600',
     letterSpacing: -0.2,
     flexShrink: 0,
@@ -370,6 +333,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     alignItems: 'center',
     justifyContent: 'center',
+    borderWidth: 1,
   },
   emptyText: {
     fontSize: 13,

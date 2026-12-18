@@ -68,6 +68,8 @@ const emptyPatch = <T,>(): SyncPatch<T> => ({ upserts: [], removeIds: new Set(),
 
 /** Applies a sync patch to the *current* list so edits made during a sync are never lost. */
 export function applyPatch<T extends SyncItem>(list: T[], patch: SyncPatch<T>): T[] {
+  // Most syncs bring nothing new; returning the same list lets callers skip saving and re-rendering.
+  if (!patch.upserts.length && !patch.removeIds.size && !patch.accepted.size && !patch.markDirty.size) return list;
   const map = new Map<string, T>();
   for (const item of list) map.set(item.id, item);
 
@@ -75,6 +77,7 @@ export function applyPatch<T extends SyncItem>(list: T[], patch: SyncPatch<T>): 
     const local = map.get(remote.id);
     // Remote wins unless the local copy has unsynced, newer edits.
     if (local && !local.synced && (local.updatedAt || 0) >= (remote.updatedAt || 0)) continue;
+    if (local?.synced && local.updatedAt === remote.updatedAt) continue; // already have this version
     map.set(remote.id, { ...remote, synced: true });
   }
   for (const id of patch.removeIds) map.delete(id);
@@ -86,7 +89,8 @@ export function applyPatch<T extends SyncItem>(list: T[], patch: SyncPatch<T>): 
     const item = map.get(id);
     if (item && (item.updatedAt || 0) === version) map.set(id, { ...item, synced: true });
   }
-  return Array.from(map.values());
+  const next = Array.from(map.values());
+  return next.length === list.length && next.every((item, i) => item === list[i]) ? list : next;
 }
 
 export async function runSync<T extends SyncItem>(

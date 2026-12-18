@@ -14,7 +14,7 @@ import {
 } from 'react-native';
 import { useAuth, MIN_PASSWORD_LENGTH } from '../context/AuthContext';
 import { useTheme } from '../theme/ThemeContext';
-import { useToast } from '../context/ToastContext';
+import { ToastInModal, useToast } from '../context/ToastContext';
 import { X, Fingerprint, ShieldCheck, RefreshCw } from 'lucide-react-native';
 import * as Updates from 'expo-updates';
 
@@ -29,6 +29,66 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ visible, onClose }) 
   return <ProfileSheetForm visible={visible} onClose={onClose} />;
 };
 
+/** Lets the user prove they own their email; needed for statements and password recovery. */
+const VerifyEmailCard: React.FC = () => {
+  const { user, sendEmailCode, verifyEmail } = useAuth();
+  const { theme } = useTheme();
+  const { toast } = useToast();
+  const [sent, setSent] = useState(false);
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const run = async (action: () => Promise<{ success: boolean; error?: string }>, done: () => void) => {
+    setBusy(true);
+    try {
+      const res = await action();
+      if (res.success) done(); else toast(res.error || 'Something went wrong');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const send = () => run(sendEmailCode, () => { setSent(true); toast(`Code sent to ${user?.email}`); });
+  const verify = () => run(() => verifyEmail(code), () => toast('Email verified ✓'));
+  const ready = /^\d{6}$/.test(code.trim());
+
+  return (
+    <View style={[styles.verifyCard, { backgroundColor: theme.fieldBg, borderColor: theme.accent }]}>
+      <Text style={[styles.bioTitle, { color: theme.text }]}>Verify your email</Text>
+      <Text style={[styles.bioSubtitle, { color: theme.muted }]}>
+        {sent ? `Enter the 6-digit code sent to ${user?.email}. Check spam if you cannot find it.` : 'Needed to email statements.'}
+      </Text>
+      <View style={styles.verifyRow}>
+        {sent && (
+          <TextInput
+            value={code}
+            onChangeText={setCode}
+            placeholder="6-digit code"
+            placeholderTextColor={theme.muted}
+            keyboardType="number-pad"
+            autoComplete="one-time-code"
+            textContentType="oneTimeCode"
+            maxLength={6}
+            style={[styles.field, styles.verifyInput, { backgroundColor: theme.card, borderColor: theme.line, color: theme.text }]}
+          />
+        )}
+        <TouchableOpacity
+          style={[styles.btn, styles.verifyBtn, { backgroundColor: theme.text, opacity: busy || (sent && !ready) ? 0.5 : 1 }]}
+          onPress={sent ? verify : send}
+          disabled={busy || (sent && !ready)}
+          accessibilityRole="button"
+        >
+          <Text style={[styles.btnText, { color: theme.card }]}>{busy ? 'Please wait…' : sent ? 'Verify' : 'Send code'}</Text>
+        </TouchableOpacity>
+      </View>
+      {sent && (
+        <TouchableOpacity onPress={send} disabled={busy} hitSlop={10} accessibilityRole="button">
+          <Text style={[styles.updateCheckText, { color: theme.accent }]}>Send a new code</Text>
+        </TouchableOpacity>
+      )}
+    </View>
+  );
+};
+
 const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => {
   const {
     user,
@@ -37,6 +97,7 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
     isBiometricEnabled,
     enableBiometric,
     disableBiometric,
+    isCloudAccount,
   } = useAuth();
   const { theme } = useTheme();
   const { toast } = useToast();
@@ -78,8 +139,7 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
     setUpdateStatus('Checking for updates...');
     try {
       if (!Updates.isEnabled) {
-        setUpdateStatus('Running in Dev / Expo Go (OTA inactive)');
-        toast('Updates active in standalone release APK build');
+        setUpdateStatus('Updates only work in the installed app');
         return;
       }
       const update = await Updates.checkForUpdateAsync();
@@ -102,9 +162,7 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
       }
     } catch (err: any) {
       console.warn('[Updates] Check update note:', err?.message);
-      const errMsg = err?.message || 'Check failed';
-      setUpdateStatus(`Check note: ${errMsg.slice(0, 35)}`);
-      toast(`Update check note: ${errMsg.slice(0, 45)}`);
+      setUpdateStatus('Could not check. Try again when you are online.');
     } finally {
       setIsCheckingUpdate(false);
     }
@@ -176,6 +234,8 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
                     style={[styles.closeBtn, { backgroundColor: theme.card, borderColor: theme.line }]}
                     onPress={onClose}
                     activeOpacity={0.7}
+                    accessibilityRole="button"
+                    accessibilityLabel="Close"
                   >
                     <X size={16} color={theme.text} strokeWidth={2.2} />
                   </TouchableOpacity>
@@ -202,6 +262,8 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
                     </Text>
                   </View>
                 </View>
+
+                {isCloudAccount && user?.emailVerified === false && <VerifyEmailCard />}
 
                 {/* Display Name */}
                 <View style={styles.fieldGroup}>
@@ -256,6 +318,8 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
                     placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
                     placeholderTextColor={theme.muted}
                     secureTextEntry
+                    autoCapitalize="none"
+                    autoComplete="new-password"
                     style={[
                       styles.field,
                       {
@@ -315,8 +379,8 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
                           {!isBiometricAvailable
                             ? 'Not supported on this device'
                             : isBiometricEnabled
-                            ? 'Enabled · Fast 1-tap offline sign in'
-                            : 'Disabled · Enable for instant unlock'}
+                            ? 'On · also locks the app when you leave it'
+                            : 'Off · turn on to lock the app'}
                         </Text>
                       </View>
                     </View>
@@ -352,10 +416,10 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
                       </View>
                       <View style={styles.bioTextWrap}>
                         <Text style={[styles.bioTitle, { color: theme.text }]}>
-                          Over-The-Air (OTA) Updates
+                          App version
                         </Text>
                         <Text style={[styles.bioSubtitle, { color: theme.muted }]}>
-                          {updateStatus || (Updates.isEnabled ? (Updates.updateId ? `Update: ${Updates.updateId.slice(0, 8)}...` : 'Release build (Embedded)') : 'Dev / Expo Go')}
+                          {updateStatus || (Updates.isEnabled ? (Updates.updateId ? `Build ${Updates.updateId.slice(0, 8)} · updates automatically` : 'Updates automatically') : 'Development build')}
                         </Text>
                       </View>
                     </View>
@@ -400,11 +464,16 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
         </View>
       </TouchableWithoutFeedback>
     </KeyboardAvoidingView>
+    <ToastInModal />
   </Modal>
 );
 };
 
 const styles = StyleSheet.create({
+  verifyCard: { borderWidth: 1, padding: 12, gap: 8 },
+  verifyRow: { flexDirection: 'row', gap: 8 },
+  verifyInput: { flex: 1, minWidth: 0, letterSpacing: 2 },
+  verifyBtn: { minHeight: 44, paddingHorizontal: 16 },
   keyboardAvoid: {
     flex: 1,
     width: '100%',
