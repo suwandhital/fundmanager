@@ -9,6 +9,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../theme/ThemeContext';
 import { useAuth } from '../context/AuthContext';
+import { useLoans } from '../context/LoanContext';
 import { useToast } from '../context/ToastContext';
 import { Header } from '../components/Header';
 import { BalanceCard } from '../components/BalanceCard';
@@ -26,6 +27,13 @@ import { Plus, Fingerprint, CreditCard, ArrowDownLeft, ArrowUpRight, TrendingUp 
 
 type ActiveTab = 'transactions' | 'to_pay' | 'to_receive' | 'analysis';
 
+const TABS: { key: ActiveTab; label: string; Icon: typeof CreditCard }[] = [
+  { key: 'transactions', label: 'Home', Icon: CreditCard },
+  { key: 'to_pay', label: 'To pay', Icon: ArrowDownLeft },
+  { key: 'to_receive', label: 'To receive', Icon: ArrowUpRight },
+  { key: 'analysis', label: 'Analysis', Icon: TrendingUp },
+];
+
 export const MainScreen: React.FC = () => {
   const { theme } = useTheme();
   const { shouldPromptBio, enableBiometric, dismissBioPrompt } = useAuth();
@@ -41,7 +49,10 @@ export const MainScreen: React.FC = () => {
   // Loan Sheets State
   const [loanSheetVisible, setLoanSheetVisible] = useState(false);
   const [loanDetailVisible, setLoanDetailVisible] = useState(false);
-  const [selectedLoan, setSelectedLoan] = useState<Loan | null>(null);
+  // Only the id is kept, so the open sheet always shows the loan as it is now (payments, sync).
+  const [selectedLoanId, setSelectedLoanId] = useState<string | null>(null);
+  const { loans } = useLoans();
+  const selectedLoan = loans.find(l => l.id === selectedLoanId) ?? null;
   const [loanToEdit, setLoanToEdit] = useState<Loan | null>(null);
   const [loanSheetDefaultType, setLoanSheetDefaultType] = useState<LoanType>('to_pay');
 
@@ -63,7 +74,7 @@ export const MainScreen: React.FC = () => {
   };
 
   const handleSelectLoan = (loan: Loan) => {
-    setSelectedLoan(loan);
+    setSelectedLoanId(loan.id);
     setLoanDetailVisible(true);
   };
 
@@ -82,216 +93,64 @@ export const MainScreen: React.FC = () => {
     }
   };
 
+  const fabColor = activeTab === 'to_pay' ? theme.expense : activeTab === 'to_receive' ? theme.income : theme.text;
+
   return (
     <View style={[styles.root, { backgroundColor: theme.bg }]}>
-      {/* ── Fixed top controls ── */}
       <Header />
 
-      {/* Little space above total balance section */}
-      <View style={styles.balanceSection}>
-        <BalanceCard />
-      </View>
-
-      {/* Overview Graph: visible on all tabs */}
-      <View style={styles.chartSection}>
-        <LineChart />
-      </View>
-
-      {/* ── Dynamic Section: switched between Transactions, To Pay & To Receive ── */}
-      <View
-        style={[
-          styles.contentSection,
-          { paddingBottom: Math.max(insets.bottom, 10) },
-        ]}
-      >
-        {/* ── Segmented Navigation Row (Switching only the lower section) ── */}
-        <View style={[styles.tabBar, { backgroundColor: theme.fieldBg, borderColor: theme.line }]}>
-          <TouchableOpacity
-            style={[
-              styles.tabBtn,
-              activeTab === 'transactions' && [
-                styles.tabBtnActive,
-                { backgroundColor: theme.text },
-              ],
-            ]}
-            onPress={() => setActiveTab('transactions')}
-            activeOpacity={0.8}
-          >
-            <CreditCard
-              size={13}
-              color={activeTab === 'transactions' ? theme.card : theme.muted}
-              strokeWidth={2.4}
-              style={{ marginRight: 5 }}
-            />
-            <Text
-              style={[
-                styles.tabBtnText,
-                {
-                  color: activeTab === 'transactions' ? theme.card : theme.muted,
-                  fontWeight: activeTab === 'transactions' ? '700' : '600',
-                },
-              ]}
-            >
-              Transactions
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[
-              styles.tabBtn,
-              activeTab === 'to_pay' && [
-                styles.tabBtnActive,
-                { backgroundColor: theme.text },
-              ],
-            ]}
-            onPress={() => setActiveTab('to_pay')}
-            activeOpacity={0.8}
-          >
-            <ArrowDownLeft
-              size={13}
-              color={activeTab === 'to_pay' ? '#f87171' : theme.muted}
-              strokeWidth={2.5}
-              style={{ marginRight: 4 }}
-            />
-            <Text
-              style={[
-                styles.tabBtnText,
-                {
-                  color: activeTab === 'to_pay' ? theme.card : theme.muted,
-                  fontWeight: activeTab === 'to_pay' ? '700' : '600',
-                },
-              ]}
-            >
-              To Pay
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[
-              styles.tabBtn,
-              activeTab === 'to_receive' && [
-                styles.tabBtnActive,
-                { backgroundColor: theme.text },
-              ],
-            ]}
-            onPress={() => setActiveTab('to_receive')}
-            activeOpacity={0.8}
-          >
-            <ArrowUpRight
-              size={13}
-              color={activeTab === 'to_receive' ? '#4ade80' : theme.muted}
-              strokeWidth={2.5}
-              style={{ marginRight: 4 }}
-            />
-            <Text
-              style={[
-                styles.tabBtnText,
-                {
-                  color: activeTab === 'to_receive' ? theme.card : theme.muted,
-                  fontWeight: activeTab === 'to_receive' ? '700' : '600',
-                },
-              ]}
-            >
-              To Receive
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[
-              styles.tabBtn,
-              activeTab === 'analysis' && [
-                styles.tabBtnActive,
-                { backgroundColor: theme.text },
-              ],
-            ]}
-            onPress={() => setActiveTab('analysis')}
-            activeOpacity={0.8}
-          >
-            <TrendingUp
-              size={13}
-              color={activeTab === 'analysis' ? theme.card : theme.accent}
-              strokeWidth={2.4}
-              style={{ marginRight: 3 }}
-            />
-            <Text
-              style={[
-                styles.tabBtnText,
-                {
-                  color: activeTab === 'analysis' ? theme.card : theme.muted,
-                  fontWeight: activeTab === 'analysis' ? '700' : '600',
-                },
-              ]}
-            >
-              Analysis
-            </Text>
-          </TouchableOpacity>
-        </View>
-
-        {/* Tab View 1: Transactions (Default view) */}
+      <View style={styles.content}>
         {activeTab === 'transactions' && (
-          <View style={styles.viewContainer}>
-            <View style={styles.filterSection}>
-              <FilterBar />
-            </View>
-            <View style={styles.listContainer}>
-              <TransactionList onSelectTransaction={handleSelectTx} />
-            </View>
-          </View>
+          <TransactionList
+            onSelectTransaction={handleSelectTx}
+            header={
+              <>
+                <BalanceCard />
+                <LineChart />
+                <FilterBar />
+              </>
+            }
+          />
         )}
-
-        {/* Tab View 2: To Pay (Debts & Loans Borrowed) */}
-        {activeTab === 'to_pay' && (
-          <View style={styles.viewContainer}>
-            <View style={styles.summaryWrap}>
-              <LoanSummaryCard type="to_pay" />
-            </View>
-            <View style={styles.listContainer}>
-              <LoanList type="to_pay" onSelectLoan={handleSelectLoan} />
-            </View>
-          </View>
+        {(activeTab === 'to_pay' || activeTab === 'to_receive') && (
+          <LoanList key={activeTab} type={activeTab} onSelectLoan={handleSelectLoan} header={<LoanSummaryCard type={activeTab} />} />
         )}
+        {activeTab === 'analysis' && <AnalysisView />}
 
-        {/* Tab View 3: To Receive (Lent Money & Receivables) */}
-        {activeTab === 'to_receive' && (
-          <View style={styles.viewContainer}>
-            <View style={styles.summaryWrap}>
-              <LoanSummaryCard type="to_receive" />
-            </View>
-            <View style={styles.listContainer}>
-              <LoanList type="to_receive" onSelectLoan={handleSelectLoan} />
-            </View>
-          </View>
-        )}
-
-        {/* Tab View 4: Analysis (Deep Monthly & Category Insights) */}
-        {activeTab === 'analysis' && (
-          <View style={styles.viewContainer}>
-            <AnalysisView />
-          </View>
+        {activeTab !== 'analysis' && (
+          <TouchableOpacity
+            style={[styles.fab, { backgroundColor: fabColor }]}
+            onPress={handleOpenAdd}
+            activeOpacity={0.88}
+            accessibilityRole="button"
+            accessibilityLabel={activeTab === 'transactions' ? 'Add transaction' : activeTab === 'to_pay' ? 'Add money you owe' : 'Add money owed to you'}
+          >
+            <Plus size={24} color={activeTab === 'transactions' ? theme.card : theme.onSignal} strokeWidth={2.4} />
+          </TouchableOpacity>
         )}
       </View>
 
-      {/* Floating Action Button (FAB) - hidden on analysis view */}
-      {activeTab !== 'analysis' && (
-        <TouchableOpacity
-          style={[
-            styles.fab,
-            {
-              backgroundColor:
-                activeTab === 'to_pay'
-                  ? theme.expense
-                  : activeTab === 'to_receive'
-                  ? theme.income
-                  : theme.text,
-              bottom: Math.max(insets.bottom, 10) + 16,
-            },
-          ]}
-          onPress={handleOpenAdd}
-          activeOpacity={0.88}
-        >
-          <Plus size={22} color={activeTab === 'transactions' ? theme.card : '#ffffff'} strokeWidth={2.4} />
-        </TouchableOpacity>
-      )}
+      <View style={[styles.nav, { backgroundColor: theme.card, borderTopColor: theme.line, paddingBottom: insets.bottom }]}>
+        {TABS.map(({ key, label, Icon }) => {
+          const active = activeTab === key;
+          return (
+            <TouchableOpacity
+              key={key}
+              style={[styles.navBtn, { borderTopColor: active ? theme.accent : 'transparent' }]}
+              onPress={() => setActiveTab(key)}
+              activeOpacity={0.7}
+              accessibilityRole="tab"
+              accessibilityLabel={label}
+              accessibilityState={{ selected: active }}
+            >
+              <Icon size={20} color={active ? theme.accent : theme.muted} strokeWidth={2.2} />
+              <Text style={[styles.navText, { color: active ? theme.text : theme.muted, fontWeight: active ? '700' : '500' }]} numberOfLines={1}>
+                {label}
+              </Text>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
 
       {/* Transaction CRUD Sheet */}
       <TransactionSheet
@@ -319,14 +178,14 @@ export const MainScreen: React.FC = () => {
         visible={loanDetailVisible}
         onClose={() => {
           setLoanDetailVisible(false);
-          setSelectedLoan(null);
+          setSelectedLoanId(null);
         }}
         loan={selectedLoan}
         onEditLoan={handleEditLoan}
       />
 
       {/* Biometric setup prompt modal — asks user on each login until activated */}
-      <Modal visible={shouldPromptBio} transparent animationType="fade">
+      <Modal visible={shouldPromptBio} transparent animationType="fade" onRequestClose={dismissBioPrompt}>
         <View style={styles.modalOverlay}>
           <View
             style={[
@@ -379,67 +238,16 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
   },
-  balanceSection: {
-    paddingHorizontal: 14,
-    marginTop: 6,
-    marginBottom: 6,
-  },
-  chartSection: {
-    paddingHorizontal: 14,
-    marginBottom: 6,
-  },
-  contentSection: {
-    flex: 1,
-    minHeight: 0,
-    paddingHorizontal: 14,
-  },
-  tabBar: {
-    flexDirection: 'row',
-    borderRadius: 0,
-    padding: 3,
-    borderWidth: 1,
-    marginBottom: 6,
-  },
-  tabBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 6.5,
-    borderRadius: 0,
-  },
-  tabBtnActive: {
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.12,
-    shadowRadius: 4,
-    elevation: 2,
-  },
-  tabBtnText: {
-    fontSize: 11.5,
-  },
-  viewContainer: {
-    flex: 1,
-    minHeight: 0,
-  },
-  filterSection: {
-    marginTop: 4,
-    marginBottom: 2,
-  },
-  summaryWrap: {
-    marginTop: 4,
-    marginBottom: 2,
-  },
-  listContainer: {
-    flex: 1,
-    minHeight: 0,
-  },
+  content: { flex: 1, minHeight: 0, paddingHorizontal: 14 },
+  nav: { flexDirection: 'row', borderTopWidth: 1 },
+  navBtn: { flex: 1, minHeight: 56, alignItems: 'center', justifyContent: 'center', gap: 3, borderTopWidth: 2, marginTop: -1 },
+  navText: { fontSize: 11 },
   fab: {
     position: 'absolute',
-    right: 18,
-    width: 48,
-    height: 48,
-    borderRadius: 0,
+    right: 16,
+    bottom: 16,
+    width: 54,
+    height: 54,
     alignItems: 'center',
     justifyContent: 'center',
     shadowColor: '#000',

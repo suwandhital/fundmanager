@@ -76,7 +76,7 @@ export const LoanSummaryCard: React.FC<LoanSummaryCardProps> = ({ type }) => {
         <View style={styles.metric}>
           <View style={styles.interestLabelRow}>
             <Clock size={10} color="#fbbf24" strokeWidth={2.2} style={{ marginRight: 3 }} />
-            <Text style={styles.metricLabel}>Counting Interest</Text>
+            <Text style={styles.metricLabel}>Interest</Text>
           </View>
           <Text style={[styles.metricVal, { color: '#fde047' }]} numberOfLines={1}>
             +{money(totals.totalInterest)}

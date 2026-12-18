@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -10,80 +10,81 @@ import {
   Platform,
   ActivityIndicator,
 } from 'react-native';
-import { useAuth } from '../context/AuthContext';
+import { useAuth, MIN_PASSWORD_LENGTH } from '../context/AuthContext';
 import { useTheme } from '../theme/ThemeContext';
 import { Eye, EyeOff, Fingerprint, WalletCards } from 'lucide-react-native';
 
-type Mode = 'login' | 'register';
+type Mode = 'login' | 'register' | 'forgot' | 'reset';
+
+const COPY: Record<Mode, { tagline: string; button: string }> = {
+  login: { tagline: 'Sign in to your account', button: 'Log in' },
+  register: { tagline: 'Create your account', button: 'Create account' },
+  forgot: { tagline: 'We will email you a code to reset your password', button: 'Send code' },
+  reset: { tagline: 'Enter the code we emailed you', button: 'Reset password' },
+};
 
 export const AuthScreen: React.FC = () => {
-  const {
-    login,
-    register,
-    loginWithBiometric,
-    isBiometricAvailable,
-    isBiometricEnabled,
-  } = useAuth();
+  const { login, register, loginWithBiometric, requestPasswordReset, resetPassword, isBiometricAvailable, isBiometricEnabled } = useAuth();
   const { theme, themeMode } = useTheme();
 
   const [mode, setMode] = useState<Mode>('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [code, setCode] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const emailRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+  const passwordRef = useRef<React.ComponentRef<typeof TextInput>>(null);
 
   const isLogin = mode === 'login';
-
   const clearError = () => setError('');
 
-  const handleSubmit = useCallback(async () => {
+  // The email is kept: whoever switches screens is usually the same person.
+  const goTo = (next: Mode) => {
     clearError();
-    const cleanEmail = email.trim().toLowerCase();
+    setPassword('');
+    setCode('');
+    setMode(next);
+  };
 
-    if (!isLogin && !name.trim()) {
-      setError('Please enter your name');
-      return;
-    }
-    if (!cleanEmail || !password) {
-      setError('Please fill in all fields');
-      return;
-    }
+  const problem = (cleanEmail: string): string | null => {
+    if (mode === 'register' && !name.trim()) return 'Please enter your name';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) return 'Please enter a valid email address';
+    if (mode === 'reset' && !/^\d{6}$/.test(code.trim())) return 'Enter the 6-digit code from the email';
+    if (mode !== 'forgot' && !password) return 'Please enter your password';
+    if ((mode === 'register' || mode === 'reset') && password.length < MIN_PASSWORD_LENGTH) return `Use at least ${MIN_PASSWORD_LENGTH} characters for your password`;
+    return null;
+  };
+
+  const handleSubmit = async () => {
+    if (isSubmitting) return;
+    const cleanEmail = email.trim().toLowerCase();
+    const issue = problem(cleanEmail);
+    setError(issue ?? '');
+    if (issue) return;
 
     setIsSubmitting(true);
     try {
-      let res: { success: boolean; error?: string };
-      if (isLogin) {
-        res = await login(cleanEmail, password);
-      } else {
-        res = await register(name.trim(), cleanEmail, password);
-      }
-
-      if (!res.success) {
-        setError(res.error ?? 'Something went wrong');
-      }
+      const res =
+        mode === 'login' ? await login(cleanEmail, password)
+        : mode === 'register' ? await register(name.trim(), cleanEmail, password)
+        : mode === 'forgot' ? await requestPasswordReset(cleanEmail)
+        : await resetPassword(cleanEmail, code, password);
+      if (!res.success) setError(res.error ?? 'Something went wrong');
+      else if (mode === 'forgot') goTo('reset');
     } catch (err: any) {
-      setError(err?.message || 'Authentication error');
+      setError(err?.message || 'Something went wrong');
     } finally {
       setIsSubmitting(false);
     }
-  }, [isLogin, name, email, password, login, register]);
+  };
 
-  const handleBiometricLogin = useCallback(async () => {
+  const handleBiometricLogin = async () => {
     clearError();
     const res = await loginWithBiometric();
-    if (!res.success) {
-      setError(res.error ?? 'Biometric login failed');
-    }
-  }, [loginWithBiometric]);
-
-  const switchMode = () => {
-    clearError();
-    setName('');
-    setEmail('');
-    setPassword('');
-    setMode(prev => (prev === 'login' ? 'register' : 'login'));
+    if (!res.success) setError(res.error ?? 'Biometric login failed');
   };
 
   return (
@@ -105,14 +106,14 @@ export const AuthScreen: React.FC = () => {
           <Text style={[styles.brandOwner, { color: theme.income }]}>{"Suwan's"}</Text>
           <Text style={[styles.brandName, { color: theme.text }]}>FundManager</Text>
           <Text style={[styles.brandTagline, { color: theme.muted }]}>
-            {isLogin ? 'Sign in to your account' : 'Create your account'}
+            {COPY[mode].tagline}
           </Text>
         </View>
 
         {/* ── Form ── */}
         <View style={styles.form}>
           {/* Name (register only) */}
-          {!isLogin && (
+          {mode === 'register' && (
             <View style={styles.fieldWrap}>
               <Text style={[styles.fieldLabel, { color: theme.muted }]}>Full Name</Text>
               <TextInput
@@ -124,6 +125,9 @@ export const AuthScreen: React.FC = () => {
                 placeholder="Your name"
                 placeholderTextColor={theme.muted}
                 autoCapitalize="words"
+                autoComplete="name"
+                maxLength={60}
+                onSubmitEditing={() => emailRef.current?.focus()}
                 style={[
                   styles.field,
                   {
@@ -141,6 +145,7 @@ export const AuthScreen: React.FC = () => {
           <View style={styles.fieldWrap}>
             <Text style={[styles.fieldLabel, { color: theme.muted }]}>Email</Text>
             <TextInput
+              ref={emailRef}
               value={email}
               onChangeText={v => {
                 setEmail(v);
@@ -151,6 +156,10 @@ export const AuthScreen: React.FC = () => {
               keyboardType="email-address"
               autoCapitalize="none"
               autoCorrect={false}
+              autoComplete="email"
+              textContentType="username"
+              editable={mode !== 'reset'}
+              onSubmitEditing={() => (mode === 'forgot' ? handleSubmit() : passwordRef.current?.focus())}
               style={[
                 styles.field,
                 {
@@ -163,9 +172,37 @@ export const AuthScreen: React.FC = () => {
             />
           </View>
 
+          {mode === 'reset' && (
+            <View style={styles.fieldWrap}>
+              <Text style={[styles.fieldLabel, { color: theme.muted }]}>Code</Text>
+              <TextInput
+                value={code}
+                onChangeText={v => { setCode(v); clearError(); }}
+                placeholder="6-digit code"
+                placeholderTextColor={theme.muted}
+                keyboardType="number-pad"
+                autoComplete="one-time-code"
+                textContentType="oneTimeCode"
+                maxLength={6}
+                style={[styles.field, { backgroundColor: theme.fieldBg, borderColor: theme.line, color: theme.text }]}
+              />
+              <Text style={[styles.hint, { color: theme.muted }]}>
+                If this address has an account, the code arrives within a minute. Check spam too.
+              </Text>
+            </View>
+          )}
+
           {/* Password */}
+          {mode !== 'forgot' && (
           <View style={styles.fieldWrap}>
-            <Text style={[styles.fieldLabel, { color: theme.muted }]}>Password</Text>
+            <View style={styles.labelRow}>
+              <Text style={[styles.fieldLabel, { color: theme.muted }]}>{mode === 'reset' ? 'New password' : 'Password'}</Text>
+              {isLogin && (
+                <TouchableOpacity onPress={() => goTo('forgot')} hitSlop={12} accessibilityRole="button">
+                  <Text style={[styles.forgot, { color: theme.accent }]}>Forgot password?</Text>
+                </TouchableOpacity>
+              )}
+            </View>
             <View
               style={[
                 styles.passwordWrap,
@@ -173,6 +210,7 @@ export const AuthScreen: React.FC = () => {
               ]}
             >
               <TextInput
+                ref={passwordRef}
                 value={password}
                 onChangeText={v => {
                   setPassword(v);
@@ -181,6 +219,9 @@ export const AuthScreen: React.FC = () => {
                 placeholder={isLogin ? '••••••••' : 'Min. 8 characters'}
                 placeholderTextColor={theme.muted}
                 secureTextEntry={!showPass}
+                autoCorrect={false}
+                autoComplete={isLogin ? 'current-password' : 'new-password'}
+                textContentType={isLogin ? 'password' : 'newPassword'}
                 autoCapitalize="none"
                 style={[styles.passwordInput, { color: theme.text }]}
                 returnKeyType="done"
@@ -188,7 +229,9 @@ export const AuthScreen: React.FC = () => {
               />
               <TouchableOpacity
                 onPress={() => setShowPass(p => !p)}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                hitSlop={{ top: 14, bottom: 14, left: 14, right: 14 }}
+                accessibilityRole="button"
+                accessibilityLabel={showPass ? 'Hide password' : 'Show password'}
               >
                 {showPass ? (
                   <EyeOff size={17} color={theme.muted} strokeWidth={1.8} />
@@ -198,6 +241,7 @@ export const AuthScreen: React.FC = () => {
               </TouchableOpacity>
             </View>
           </View>
+          )}
 
           {/* Error */}
           {!!error && (
@@ -232,7 +276,7 @@ export const AuthScreen: React.FC = () => {
               <ActivityIndicator size="small" color={theme.card} />
             ) : (
               <Text style={[styles.btnText, { color: theme.card }]}>
-                {isLogin ? 'Log in' : 'Create account'}
+                {COPY[mode].button}
               </Text>
             )}
           </TouchableOpacity>
@@ -259,9 +303,9 @@ export const AuthScreen: React.FC = () => {
         {/* ── Switch mode ── */}
         <View style={styles.switchRow}>
           <Text style={[styles.switchMuted, { color: theme.muted }]}>
-            {isLogin ? "Don't have an account? " : 'Already have an account? '}
+            {isLogin ? "Don't have an account? " : mode === 'register' ? 'Already have an account? ' : 'Remembered it? '}
           </Text>
-          <TouchableOpacity onPress={switchMode} activeOpacity={0.7}>
+          <TouchableOpacity onPress={() => goTo(isLogin ? 'register' : 'login')} activeOpacity={0.7} hitSlop={12} accessibilityRole="button">
             <Text style={[styles.switchLink, { color: theme.accent }]}>
               {isLogin ? 'Sign up' : 'Log in'}
             </Text>
@@ -343,6 +387,9 @@ const styles = StyleSheet.create({
     fontSize: 14,
     ...(Platform.OS === 'web' ? { outlineStyle: 'none' as any } : {}),
   },
+  labelRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  forgot: { fontSize: 12.5, fontWeight: '600' },
+  hint: { fontSize: 12, lineHeight: 17, paddingLeft: 2 },
   passwordWrap: {
     flexDirection: 'row',
     alignItems: 'center',

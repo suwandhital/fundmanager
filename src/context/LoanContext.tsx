@@ -2,8 +2,8 @@ import React, { createContext, useContext, useMemo, useCallback, ReactNode } fro
 import { Loan, LoanPayment, LoanType } from '../types';
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
-import { uid, sanitizeString } from '../utils/crypto';
-import { ymd } from '../utils/formatters';
+import { uid, sanitizeString, sanitizeAmount } from '../utils/crypto';
+import { ymd, isValidYmd, money } from '../utils/formatters';
 import { seedDemoLoans, migrateLoan } from '../utils/sampleData';
 import { calculateLoanDetails } from '../utils/loanCalculations';
 import { useSyncedCollection, SyncOutcome } from '../hooks/useSyncedCollection';
@@ -12,7 +12,7 @@ interface LoanTotals { totalPrincipal: number; totalInterest: number; totalOutst
 
 interface LoanContextType {
   loans: Loan[]; toPayLoans: Loan[]; toReceiveLoans: Loan[]; toPayTotals: LoanTotals; toReceiveTotals: LoanTotals;
-  isLoading: boolean; isSyncing: boolean;
+  isLoading: boolean; isSyncing: boolean; unsyncedCount: number;
   saveLoan: (loanData: { id?: string | null; type: LoanType; person: string; phone?: string; principal: number | string; startDate: string; dueDate?: string; interestRate: number | string; interestType: 'none' | 'monthly' | 'yearly'; note?: string }) => Promise<{ success: boolean; error?: string }>;
   deleteLoan: (id: string) => Promise<boolean>;
   addPayment: (loanId: string, payment: { amount: number | string; date: string; type: 'interest' | 'principal' | 'both'; principalPaid?: number | string; interestPaid?: number | string; note?: string }) => Promise<{ success: boolean; error?: string }>;
@@ -35,6 +35,8 @@ export const LoanProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const toPayLoans = useMemo(() => loans.filter(l => l.type === 'to_pay'), [loans]);
   const toReceiveLoans = useMemo(() => loans.filter(l => l.type === 'to_receive'), [loans]);
 
+  const unsyncedCount = useMemo(() => loans.filter(l => !l.synced).length, [loans]);
+
   const computeTotals = useCallback((list: Loan[]): LoanTotals => {
     let tp = 0, ti = 0, to = 0, ac = 0, sc = 0;
     for (const l of list) {
@@ -55,17 +57,20 @@ export const LoanProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const personClean = sanitizeString(loanData.person, 60);
     if (!personClean) return { success: false, error: 'Person / Entity name is required' };
 
-    const parsedPrincipal = typeof loanData.principal === 'number' ? loanData.principal : parseFloat(loanData.principal);
-    if (!isFinite(parsedPrincipal) || isNaN(parsedPrincipal) || parsedPrincipal <= 0) return { success: false, error: 'Please enter a valid principal amount' };
+    const parsedPrincipal = sanitizeAmount(loanData.principal);
+    if (!parsedPrincipal) return { success: false, error: 'Please enter a valid principal amount' };
+    if (loanData.startDate && !isValidYmd(loanData.startDate)) return { success: false, error: 'Pick a valid start date' };
+    if (loanData.dueDate && loanData.startDate && loanData.dueDate < loanData.startDate) return { success: false, error: 'The due date is before the start date' };
 
     const parsedRate = typeof loanData.interestRate === 'number' ? loanData.interestRate : parseFloat(String(loanData.interestRate || '0'));
     const cleanRate = isFinite(parsedRate) && !isNaN(parsedRate) && parsedRate >= 0 ? parsedRate : 0;
+    if (cleanRate > 1000) return { success: false, error: 'Interest rate cannot be more than 1000%' };
 
     const isEditing = !!loanData.id;
     const now = Date.now();
     const fields = {
       type: loanData.type, person: personClean, phone: loanData.phone ? sanitizeString(loanData.phone, 30) : undefined,
-      principal: Math.round(parsedPrincipal * 100) / 100, dueDate: loanData.dueDate || undefined, interestRate: cleanRate,
+      principal: parsedPrincipal, dueDate: loanData.dueDate || undefined, interestRate: cleanRate,
       interestType: loanData.interestType, note: loanData.note ? sanitizeString(loanData.note, 200) : '', updatedAt: now, synced: false,
     };
 
@@ -91,13 +96,20 @@ export const LoanProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   // ── CRUD: Payment ───────────────────────────────────────────────────────────
   const addPayment = useCallback(async (loanId: string, payment: { amount: number | string; date: string; type: 'interest' | 'principal' | 'both'; principalPaid?: number | string; interestPaid?: number | string; note?: string }) => {
-    const parsedAmount = typeof payment.amount === 'number' ? payment.amount : parseFloat(payment.amount);
-    if (!isFinite(parsedAmount) || isNaN(parsedAmount) || parsedAmount <= 0) return { success: false, error: 'Please enter a valid payment amount' };
+    const parsedAmount = sanitizeAmount(payment.amount);
+    if (!parsedAmount) return { success: false, error: 'Please enter a valid payment amount' };
 
     const existingLoan = getList().find(l => l.id === loanId);
     if (!existingLoan) return { success: false, error: 'Loan not found' };
 
     const cleanDate = payment.date || ymd(new Date());
+    if (cleanDate < existingLoan.startDate) return { success: false, error: 'The payment date is before the loan started' };
+    if (cleanDate > ymd(new Date())) return { success: false, error: 'The payment date is in the future' };
+
+    const owed = calculateLoanDetails({ ...existingLoan, status: 'active' });
+    const limit = payment.type === 'principal' ? owed.remainingPrincipal : payment.type === 'both' ? owed.totalOutstanding : Infinity;
+    if (parsedAmount > limit) return { success: false, error: `Only ${money(limit)} is left to pay${payment.type === 'principal' ? ' on the principal' : ''}` };
+
     const now = Date.now();
     let pPaid = typeof payment.principalPaid === 'number' ? payment.principalPaid : parseFloat(String(payment.principalPaid || 0));
     let iPaid = typeof payment.interestPaid === 'number' ? payment.interestPaid : parseFloat(String(payment.interestPaid || 0));
@@ -105,14 +117,13 @@ export const LoanProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     if (payment.type === 'principal') { pPaid = parsedAmount; iPaid = 0; }
     else if (payment.type === 'interest') { iPaid = parsedAmount; pPaid = 0; }
     else if (payment.type === 'both' && pPaid + iPaid <= 0) {
-      const details = calculateLoanDetails(existingLoan);
-      iPaid = Math.min(parsedAmount, details.unpaidInterest);
+      iPaid = Math.min(parsedAmount, owed.unpaidInterest);
       pPaid = Math.max(0, parsedAmount - iPaid);
     }
 
     const newPayment: LoanPayment = { id: uid(), loanId, date: cleanDate, amount: Math.round(parsedAmount * 100) / 100, type: payment.type, principalPaid: Math.round(pPaid * 100) / 100, interestPaid: Math.round(iPaid * 100) / 100, note: payment.note ? sanitizeString(payment.note, 120) : '', createdAt: now };
     const updatedPayments = [newPayment, ...(existingLoan.payments || [])];
-    const updatedLoanTemp: Loan = { ...existingLoan, payments: updatedPayments };
+    const updatedLoanTemp: Loan = { ...existingLoan, payments: updatedPayments, status: 'active' };
     const detailsAfter = calculateLoanDetails(updatedLoanTemp);
     const isNowSettled = detailsAfter.remainingPrincipal <= 0 && detailsAfter.unpaidInterest <= 0;
 
@@ -128,7 +139,7 @@ export const LoanProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     if (!existingLoan) return false;
     const updatedPayments = (existingLoan.payments || []).filter(p => p.id !== paymentId);
     const now = Date.now();
-    const updatedLoanTemp: Loan = { ...existingLoan, payments: updatedPayments };
+    const updatedLoanTemp: Loan = { ...existingLoan, payments: updatedPayments, status: 'active' };
     const details = calculateLoanDetails(updatedLoanTemp);
     const status = details.remainingPrincipal > 0 ? 'active' : existingLoan.status;
     const updatedLoan: Loan = { ...existingLoan, payments: updatedPayments, status, updatedAt: now, synced: false };
@@ -160,8 +171,14 @@ export const LoanProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     return result;
   }, [runSync, toast]);
 
+  const value = useMemo(() => ({
+    loans, toPayLoans, toReceiveLoans, toPayTotals, toReceiveTotals, isLoading, isSyncing, unsyncedCount, saveLoan, deleteLoan, addPayment, deletePayment, toggleLoanStatus, syncLoansNow,
+  }), [
+    loans, toPayLoans, toReceiveLoans, toPayTotals, toReceiveTotals, isLoading, isSyncing, unsyncedCount, saveLoan, deleteLoan, addPayment, deletePayment, toggleLoanStatus, syncLoansNow,
+  ]);
+
   return (
-    <LoanContext.Provider value={{ loans, toPayLoans, toReceiveLoans, toPayTotals, toReceiveTotals, isLoading, isSyncing, saveLoan, deleteLoan, addPayment, deletePayment, toggleLoanStatus, syncLoansNow }}>
+    <LoanContext.Provider value={value}>
       {children}
     </LoanContext.Provider>
   );

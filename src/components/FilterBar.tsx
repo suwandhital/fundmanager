@@ -7,8 +7,8 @@ import { Search, X, Calendar } from 'lucide-react-native';
 
 const CHIPS: { key: TypeFilter; label: string }[] = [
   { key: 'all',     label: 'All' },
-  { key: 'income',  label: 'In'  },
-  { key: 'expense', label: 'Out' },
+  { key: 'income',  label: 'Income' },
+  { key: 'expense', label: 'Expense' },
 ];
 
 export const FilterBar: React.FC = () => {
@@ -101,7 +101,6 @@ export const FilterBar: React.FC = () => {
 const styles = StyleSheet.create({
   container: {
     gap: 6,
-    marginBottom: 8,
   },
   row: {
     flexDirection: 'row',
@@ -146,6 +145,7 @@ const styles = StyleSheet.create({
   },
   searchInput: {
     flex: 1,
+    minWidth: 0,
     fontSize: 13.5,
     paddingVertical: 0,
     ...(Platform.OS === 'web' ? { outlineStyle: 'none' as any } : {}),
@@ -159,7 +159,7 @@ const styles = StyleSheet.create({
   },
   chip: {
     paddingVertical: 7,
-    paddingHorizontal: 11,
+    paddingHorizontal: 9,
     borderRadius: 0,
     alignItems: 'center',
     justifyContent: 'center',
@@ -172,7 +172,7 @@ const styles = StyleSheet.create({
     elevation: 2,
   },
   chipText: {
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: '600',
     letterSpacing: -0.1,
   },

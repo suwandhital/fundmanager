@@ -3,7 +3,8 @@ import { View, Text, StyleSheet, ScrollView, TouchableOpacity } from 'react-nati
 import { useTransactions } from '../context/TransactionContext';
 import { useLoans } from '../context/LoanContext';
 import { useTheme } from '../theme/ThemeContext';
-import { num, fmtDate } from '../utils/formatters';
+import { calculateLoanDetails } from '../utils/loanCalculations';
+import { num, moneyShort, fmtDate } from '../utils/formatters';
 import {
   ArrowDownRight,
   PieChart,
@@ -125,8 +126,8 @@ export const AnalysisView: React.FC = () => {
     // Debt analysis
     const toPayLoans = loans.filter(l => l.type === 'to_pay' && l.status === 'active');
     const toReceiveLoans = loans.filter(l => l.type === 'to_receive' && l.status === 'active');
-    const activeDebtPrincipal = toPayLoans.reduce((sum, l) => sum + (Number(l.principal) || 0), 0);
-    const activeReceivablePrincipal = toReceiveLoans.reduce((sum, l) => sum + (Number(l.principal) || 0), 0);
+    const activeDebtPrincipal = toPayLoans.reduce((sum, l) => sum + calculateLoanDetails(l).totalOutstanding, 0);
+    const activeReceivablePrincipal = toReceiveLoans.reduce((sum, l) => sum + calculateLoanDetails(l).totalOutstanding, 0);
 
     return {
       totalIncome,
@@ -144,6 +145,16 @@ export const AnalysisView: React.FC = () => {
     };
   }, [transactions, loans]);
 
+  if (transactions.length === 0) {
+    return (
+      <View style={styles.noData}>
+        <PieChart size={32} color={theme.muted} strokeWidth={1.8} />
+        <Text style={[styles.cardTitle, { color: theme.text }]}>Nothing to analyse yet</Text>
+        <Text style={[styles.emptyText, { color: theme.muted }]}>Add a few transactions and your spending patterns will show up here.</Text>
+      </View>
+    );
+  }
+
   return (
     <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
       {/* ── 1. Executive Fund Manager Health Card ── */}
@@ -151,7 +162,7 @@ export const AnalysisView: React.FC = () => {
         <View style={styles.cardHeader}>
           <View style={styles.headerLeft}>
             <Award size={15} color={theme.accent} strokeWidth={2.4} />
-            <Text style={[styles.cardTitle, { color: theme.text }]}>FUND MANAGER ASSESSMENT</Text>
+            <Text style={[styles.cardTitle, { color: theme.text }]}>FINANCIAL HEALTH</Text>
           </View>
           <View style={[styles.scoreBadge, { backgroundColor: analysis.score >= 80 ? 'rgba(34,197,94,0.15)' : 'rgba(245,158,11,0.15)' }]}>
             <Text style={[styles.scoreText, { color: analysis.score >= 80 ? theme.income : '#f59e0b' }]}>
@@ -161,16 +172,16 @@ export const AnalysisView: React.FC = () => {
         </View>
 
         <Text style={[styles.summaryDescription, { color: theme.text }]}>
-          Overall cash flow maintains a net surplus of{' '}
+          You have {analysis.netSavings >= 0 ? 'saved' : 'overspent by'}{' '}
           <Text style={{ fontWeight: '700', color: analysis.netSavings >= 0 ? theme.income : theme.expense }}>
-            NRS {Math.abs(analysis.netSavings).toLocaleString()}
-          </Text>{' '}
-          with a <Text style={{ fontWeight: '700' }}>{analysis.savingsRate}%</Text> capital retention rate.{' '}
+            {moneyShort(Math.abs(analysis.netSavings))}
+          </Text>
+          {analysis.totalIncome > 0 && analysis.netSavings >= 0 ? <>, <Text style={{ fontWeight: '700' }}>{analysis.savingsRate}%</Text> of your income</> : null}.{' '}
           {analysis.categories.length > 0 && (
             <>
-              Highest spending concentration is focused on{' '}
+              Your biggest spending category is{' '}
               <Text style={{ fontWeight: '700', color: theme.text }}>
-                {analysis.categories[0].name} ({analysis.categories[0].percent.toFixed(1)}% of all outflows).
+                {analysis.categories[0].name} ({analysis.categories[0].percent.toFixed(1)}% of expenses).
               </Text>
             </>
           )}
@@ -188,14 +199,14 @@ export const AnalysisView: React.FC = () => {
           <View style={[styles.signalBox, { backgroundColor: theme.fieldBg, borderColor: theme.line }]}>
             <Text style={[styles.signalLabel, { color: theme.muted }]}>ACTIVE DEBT</Text>
             <Text style={[styles.signalValue, { color: theme.expense }]}>
-              NRS {analysis.activeDebtPrincipal.toLocaleString()}
+              {moneyShort(analysis.activeDebtPrincipal)}
             </Text>
           </View>
 
           <View style={[styles.signalBox, { backgroundColor: theme.fieldBg, borderColor: theme.line }]}>
             <Text style={[styles.signalLabel, { color: theme.muted }]}>TO RECEIVE</Text>
             <Text style={[styles.signalValue, { color: theme.income }]}>
-              NRS {analysis.activeReceivablePrincipal.toLocaleString()}
+              {moneyShort(analysis.activeReceivablePrincipal)}
             </Text>
           </View>
         </View>
@@ -206,7 +217,7 @@ export const AnalysisView: React.FC = () => {
         <View style={styles.cardHeader}>
           <View style={styles.headerLeft}>
             <Calendar size={15} color={theme.accent} strokeWidth={2.4} />
-            <Text style={[styles.cardTitle, { color: theme.text }]}>MONTHLY GAIN & SPEND COMPARISON</Text>
+            <Text style={[styles.cardTitle, { color: theme.text }]}>MONTH BY MONTH</Text>
           </View>
           <Text style={[styles.recordCountText, { color: theme.muted }]}>
             {analysis.months.length} Month{analysis.months.length === 1 ? '' : 's'}
@@ -240,7 +251,7 @@ export const AnalysisView: React.FC = () => {
 
                     <View style={styles.monthRight}>
                       <Text style={[styles.monthNetText, { color: net >= 0 ? theme.income : theme.expense }]}>
-                        {net >= 0 ? '+' : '-'} NRS {Math.abs(net).toLocaleString()}
+                        {net >= 0 ? '+' : '−'} {moneyShort(Math.abs(net))}
                       </Text>
                       {isExpanded ? <ChevronUp size={14} color={theme.muted} /> : <ChevronDown size={14} color={theme.muted} />}
                     </View>
@@ -302,9 +313,9 @@ export const AnalysisView: React.FC = () => {
         <View style={styles.cardHeader}>
           <View style={styles.headerLeft}>
             <PieChart size={15} color={theme.accent} strokeWidth={2.4} />
-            <Text style={[styles.cardTitle, { color: theme.text }]}>EXPENDITURE RANKING & BREAKDOWN</Text>
+            <Text style={[styles.cardTitle, { color: theme.text }]}>WHERE YOUR MONEY GOES</Text>
           </View>
-          <Text style={[styles.recordCountText, { color: theme.muted }]}>All Outflows</Text>
+          <Text style={[styles.recordCountText, { color: theme.muted }]}>All time</Text>
         </View>
 
         {analysis.categories.length === 0 ? (
@@ -328,7 +339,7 @@ export const AnalysisView: React.FC = () => {
 
                     <View style={styles.catAmountRow}>
                       <Text style={[styles.catPctBadge, { color: theme.muted }]}>{c.percent.toFixed(1)}%</Text>
-                      <Text style={[styles.catAmountText, { color: theme.text }]}>NRS {c.total.toLocaleString()}</Text>
+                      <Text style={[styles.catAmountText, { color: theme.text }]}>{moneyShort(c.total)}</Text>
                     </View>
                   </View>
 
@@ -359,7 +370,7 @@ export const AnalysisView: React.FC = () => {
               <ArrowDownRight size={15} color={theme.expense} strokeWidth={2.4} />
               <Text style={[styles.cardTitle, { color: theme.text }]}>TOP SINGLE EXPENSES</Text>
             </View>
-            <Text style={[styles.recordCountText, { color: theme.muted }]}>Highest Outflows</Text>
+            <Text style={[styles.recordCountText, { color: theme.muted }]}>All time</Text>
           </View>
 
           <View style={styles.topExpenseList}>
@@ -393,7 +404,7 @@ export const AnalysisView: React.FC = () => {
         <View style={styles.cardHeader}>
           <View style={styles.headerLeft}>
             <CheckCircle2 size={15} color={theme.income} strokeWidth={2.4} />
-            <Text style={[styles.cardTitle, { color: theme.text }]}>ACTIONABLE WEALTH DIRECTIVES</Text>
+            <Text style={[styles.cardTitle, { color: theme.text }]}>TIPS FOR YOU</Text>
           </View>
         </View>
 
@@ -402,8 +413,8 @@ export const AnalysisView: React.FC = () => {
             <Text style={[styles.directiveNum, { color: theme.accent }]}>01</Text>
             <Text style={[styles.directiveText, { color: theme.text }]}>
               {analysis.categories.length > 0
-                ? `Limit discretionary spending in "${analysis.categories[0].name}". It accounts for ${analysis.categories[0].percent.toFixed(0)}% of your expenses.`
-                : 'Maintain detailed category records to identify unnecessary drains on capital.'}
+                ? `Watch your spending on ${analysis.categories[0].name}. It makes up ${analysis.categories[0].percent.toFixed(0)}% of your expenses.`
+                : 'Record your expenses by category to see where your money goes.'}
             </Text>
           </View>
 
@@ -411,15 +422,15 @@ export const AnalysisView: React.FC = () => {
             <Text style={[styles.directiveNum, { color: theme.accent }]}>02</Text>
             <Text style={[styles.directiveText, { color: theme.text }]}>
               {analysis.activeDebtPrincipal > 0
-                ? `You have NRS ${analysis.activeDebtPrincipal.toLocaleString()} in active debt to pay. Prioritize high-interest liabilities first to prevent accrued drag.`
-                : 'Zero active debt detected. Excellent liability management! Maintain zero interest burden.'}
+                ? `You have ${moneyShort(analysis.activeDebtPrincipal)} of debt. Pay off the loan with the highest interest rate first.`
+                : 'You have no active debt. Keep it that way to avoid paying interest.'}
             </Text>
           </View>
 
           <View style={styles.directiveItem}>
             <Text style={[styles.directiveNum, { color: theme.accent }]}>03</Text>
             <Text style={[styles.directiveText, { color: theme.text }]}>
-              Aim to retain at least 30% of monthly inflows. Your current retention rate is{' '}
+              Aim to save at least 30% of your income. You are currently saving{' '}
               <Text style={{ fontWeight: '700', color: analysis.savingsRate >= 30 ? theme.income : '#f59e0b' }}>
                 {analysis.savingsRate}%
               </Text>.
@@ -432,6 +443,7 @@ export const AnalysisView: React.FC = () => {
 };
 
 const styles = StyleSheet.create({
+  noData: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 8, padding: 32 },
   scrollContent: {
     paddingBottom: 90,
     gap: 10,

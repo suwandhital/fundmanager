@@ -37,7 +37,10 @@ export function useSyncedCollection<T extends SyncItem>({ kind, user, sortKey, m
 
   const listRef = useRef<T[]>([]);
   const userRef = useRef<User | null>(user);
+  const rerunRef = useRef(false);
   const syncingRef = useRef<Promise<SyncOutcome> | null>(null);
+  const syncNowRef = useRef<(() => Promise<SyncOutcome>) | null>(null);
+  const rerunTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const optsRef = useRef({ sortKey, migrate, seedDemo });
   useLayoutEffect(() => {
@@ -63,28 +66,40 @@ export function useSyncedCollection<T extends SyncItem>({ kind, user, sortKey, m
     if (!u) return { status: 'skipped', reason: 'signed-out' };
     if (u.email === DEMO_EMAIL) return { status: 'skipped', reason: 'demo' };
     if (!(await hasCloudSession())) return { status: 'skipped', reason: 'local' };
-    if (syncingRef.current) return syncingRef.current;
+    if (syncingRef.current) {
+      // The running sync may already have read the list or the server; go once more afterwards.
+      rerunRef.current = true;
+      return syncingRef.current;
+    }
 
     const run = (async (): Promise<SyncOutcome> => {
-      setIsSyncing(true);
+      const uploading = listRef.current.some(i => !i.synced);
+      if (uploading) setIsSyncing(true);
       try {
         const result = await runSync<T>(kind, u.id, listRef.current, optsRef.current.migrate);
         // Ignore the result if the user switched accounts mid-sync.
         if (userRef.current?.id !== u.id) return { status: 'skipped', reason: 'signed-out' };
-        replaceList(applyPatch(listRef.current, result.patch));
+        const next = applyPatch(listRef.current, result.patch);
+        if (next !== listRef.current) replaceList(next);
         return result.error ? { status: 'error', error: result.error } : { status: 'ok', pushed: result.pushed, pulled: result.pulled };
       } catch (err: any) {
         return { status: 'error', error: err?.message || 'Sync failed' };
       } finally {
-        setIsSyncing(false);
+        if (uploading) setIsSyncing(false);
         syncingRef.current = null;
+        if (rerunRef.current) {
+          rerunRef.current = false;
+          rerunTimerRef.current = setTimeout(() => { syncNowRef.current?.().catch(() => {}); }, 300);
+        }
       }
     })();
     syncingRef.current = run;
     return run;
   }, [kind, replaceList]);
 
-  const scheduleSync = useCallback((delayMs = 1500) => {
+  useLayoutEffect(() => { syncNowRef.current = syncNow; }, [syncNow]);
+
+  const scheduleSync = useCallback((delayMs = 400) => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(() => { syncNow().catch(() => {}); }, delayMs);
   }, [syncNow]);
@@ -100,7 +115,7 @@ export function useSyncedCollection<T extends SyncItem>({ kind, user, sortKey, m
     const idSet = new Set(ids);
     replaceList(listRef.current.filter(i => !idSet.has(i.id)));
     if (u && u.email !== DEMO_EMAIL) {
-      queueDeletes(kind, u.id, ids).then(() => scheduleSync(500)).catch(() => {});
+      queueDeletes(kind, u.id, ids).then(() => scheduleSync(200)).catch(() => {});
     }
   }, [kind, replaceList, scheduleSync]);
 
@@ -124,7 +139,10 @@ export function useSyncedCollection<T extends SyncItem>({ kind, user, sortKey, m
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId, isDemo, kind]);
 
-  useEffect(() => () => { if (debounceRef.current) clearTimeout(debounceRef.current); }, []);
+  useEffect(() => () => {
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    if (rerunTimerRef.current) clearTimeout(rerunTimerRef.current);
+  }, []);
 
   return { items, isLoading, isSyncing, commit, removeItems, replaceList, syncNow, getList };
 }

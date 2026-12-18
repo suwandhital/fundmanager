@@ -47,11 +47,16 @@ export const sanitizeString = (str: string, maxLength: number = 100): string => 
   return str.replace(/[\x00-\x1F\x7F]/g, '').trim().slice(0, maxLength);
 };
 
-export const sanitizeAmount = (amountInput: string | number): number | null => {
-  const parsed = typeof amountInput === 'number' ? amountInput : parseFloat(amountInput);
-  if (!isFinite(parsed) || isNaN(parsed) || parsed <= 0) {
-    return null;
-  }
-  return Math.round(parsed * 100) / 100;
-};
+/** The server stores amounts below one trillion; anything larger would never sync. */
+export const MAX_AMOUNT = 999_999_999_999;
 
+/**
+ * Reads an amount as people type it ("1,000", "1,00,000.50", " 250 ").
+ * Returns null for anything ambiguous instead of guessing.
+ */
+export const sanitizeAmount = (input: string | number): number | null => {
+  const text = String(input).replace(/[,\s]/g, '');
+  if (!/^(\d+\.?\d*|\.\d+)$/.test(text)) return null;
+  const value = Math.round(parseFloat(text) * 100) / 100;
+  return value > 0 && value <= MAX_AMOUNT ? value : null;
+};

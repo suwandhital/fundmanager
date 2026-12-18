@@ -22,6 +22,7 @@ export interface User {
   email: string;
   name: string;
   createdAt: number;
+  emailVerified?: boolean;
 }
 
 export interface PeriodBucket {

@@ -1,7 +1,8 @@
 import React from 'react';
-import { View, Text, Pressable, StyleSheet, Linking } from 'react-native';
+import { View, Text, Pressable, StyleSheet } from 'react-native';
 import { Download, X } from 'lucide-react-native';
 import { useTheme } from '../theme/ThemeContext';
+import { openTrustedUrl } from '../utils/safeLink';
 import { NativeUpdateInfo } from '../hooks/useAppUpdates';
 
 interface Props {
@@ -14,7 +15,7 @@ export const UpdateBanner: React.FC<Props> = ({ info, onDismiss }) => {
   const { theme } = useTheme();
   return (
     <View style={[styles.wrap, { backgroundColor: theme.card, borderColor: theme.line }]}>
-      <Pressable style={styles.main} onPress={() => Linking.openURL(info.apkUrl).catch(() => {})} accessibilityRole="button">
+      <Pressable style={styles.main} onPress={() => openTrustedUrl(info.apkUrl)} accessibilityRole="button">
         <Download size={18} color={theme.accent} strokeWidth={2.2} />
         <View style={styles.texts}>
           <Text style={[styles.title, { color: theme.text }]}>New version available</Text>

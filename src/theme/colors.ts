@@ -12,6 +12,8 @@ export interface ThemeColors {
   accent: string;
   income: string;
   expense: string;
+  /** Text on top of a solid income / expense colour. */
+  onSignal: string;
   toastBg: string;
   toastFg: string;
   balanceGradientStart: string;
@@ -28,11 +30,12 @@ export const lightTheme: ThemeColors = {
   hover: '#f6f7f9',
   activeRow: '#fafbfc',
   text: '#0f172a',
-  muted: '#8a92a0',
+  muted: '#667085',
   line: '#eef0f4',
   accent: '#4f46e5',
-  income: '#16a34a',
-  expense: '#ef4444',
+  income: '#15803d',
+  expense: '#dc2626',
+  onSignal: '#ffffff',
   toastBg: '#0f172a',
   toastFg: '#ffffff',
   balanceGradientStart: '#0f172a',
@@ -49,11 +52,12 @@ export const darkTheme: ThemeColors = {
   hover: '#1b2230',
   activeRow: '#1a2130',
   text: '#e8edf5',
-  muted: '#7c8698',
+  muted: '#8f9aad',
   line: '#232b39',
   accent: '#818cf8',
   income: '#4ade80',
   expense: '#f87171',
+  onSignal: '#0b0f17',
   toastBg: '#e8edf5',
   toastFg: '#0b0f17',
   balanceGradientStart: '#151b28',

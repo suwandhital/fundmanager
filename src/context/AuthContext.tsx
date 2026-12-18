@@ -1,10 +1,13 @@
 import React, { createContext, useContext, useState, useEffect, useLayoutEffect, useCallback, useRef, ReactNode } from 'react';
+import { AppState } from 'react-native';
+import * as Crypto from 'expo-crypto';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { User } from '../types';
-import { uid, hashPassword, legacyDjb2Hash } from '../utils/crypto';
+import { hashPassword, legacyDjb2Hash } from '../utils/crypto';
 import { secureGet, secureSet, secureDelete } from '../utils/secureStorage';
-import { KEY_SESSION, apiFetch, isRealToken, setSessionToken, setUnauthorizedHandler } from '../utils/api';
+import { KEY_SESSION, apiFetch, getSessionToken, hasCloudSession, isRealToken, setSessionToken, setUnauthorizedHandler } from '../utils/api';
 import { moveUserData } from '../utils/storage';
+import { clearOfflineFailures, offlineWaitSeconds, recordOfflineFailure } from '../utils/loginThrottle';
 import { useToast } from './ToastContext';
 
 // Re-exported for existing imports.
@@ -19,6 +22,8 @@ const LEGACY_USERS_KEY = 'fm.users.local.v6';
 const LEGACY_SESSION_KEY = 'fm.session.active.v6';
 
 export const MIN_PASSWORD_LENGTH = 8;
+/** With biometrics enabled, the app locks after this long in the background (and on every cold start). */
+const LOCK_AFTER_MS = 2 * 60 * 1000;
 
 type AuthResult = { success: boolean; error?: string };
 type Session = { user: User; token: string | null };
@@ -58,7 +63,8 @@ async function readSession(): Promise<Session | null> {
   } catch { return null; }
 }
 
-const newBioSecret = () => `${uid()}${uid()}${uid()}`.replace(/-/g, '');
+// Uses the system CSPRNG directly: a login secret must never come from a weaker fallback.
+const newBioSecret = () => `${Crypto.randomUUID()}${Crypto.randomUUID()}${Crypto.randomUUID()}`.replace(/-/g, '');
 
 async function registerBiometric(user: User, token: string | null): Promise<void> {
   let secret = await secureGet(KEY_BIO_SECRET);
@@ -75,6 +81,8 @@ interface AuthContextType {
   isBiometricAvailable: boolean;
   isBiometricEnabled: boolean;
   shouldPromptBio: boolean;
+  isLocked: boolean;
+  unlock: () => Promise<AuthResult>;
   dismissBioPrompt: () => void;
   login: (email: string, password: string) => Promise<AuthResult>;
   register: (name: string, email: string, password: string) => Promise<AuthResult>;
@@ -83,6 +91,10 @@ interface AuthContextType {
   disableBiometric: () => Promise<void>;
   updateProfile: (name: string, newPass?: string, newEmail?: string, currentPassword?: string) => Promise<AuthResult>;
   logout: () => Promise<void>;
+  requestPasswordReset: (email: string) => Promise<AuthResult>;
+  resetPassword: (email: string, code: string, password: string) => Promise<AuthResult>;
+  sendEmailCode: () => Promise<AuthResult>;
+  verifyEmail: (code: string) => Promise<AuthResult>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -96,23 +108,57 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [isBiometricAvailable, setIsBiometricAvailable] = useState(false);
   const [isBiometricEnabled, setIsBiometricEnabled] = useState(false);
   const [hasPromptedBio, setHasPromptedBio] = useState(false);
+  const [isLocked, setIsLocked] = useState(false);
   const toastRef = useRef(toast);
   useLayoutEffect(() => { toastRef.current = toast; });
 
   const startSession = useCallback(async (session: Session) => {
     await saveSession(session);
+    setIsLocked(false);
     setUser(session.user);
     setIsCloudAccount(!!session.token);
     setHasPromptedBio(false);
     if ((await secureGet(KEY_BIO_ENABLED)) === 'true') await registerBiometric(session.user, session.token);
   }, []);
 
-  const logout = useCallback(async () => {
+  const endSession = useCallback(async () => {
     setSessionToken(null);
     await secureDelete(KEY_SESSION);
     setUser(null);
+    setIsLocked(false);
     setIsCloudAccount(false);
   }, []);
+
+  const logout = useCallback(async () => {
+    // Best effort: also end the session on the server so a copied token stops working.
+    if (await hasCloudSession()) apiFetch('/api/auth/logout', { method: 'POST', timeoutMs: 8000 }).catch(() => {});
+    await endSession();
+  }, [endSession]);
+
+  const unlock = useCallback(async (): Promise<AuthResult> => {
+    const result = await LocalAuthentication.authenticateAsync({
+      promptMessage: "Unlock Suwan's FundManager", cancelLabel: 'Cancel', disableDeviceFallback: false,
+    }).catch(() => ({ success: false }));
+    if (!result.success) return { success: false, error: 'Not unlocked. Try again or sign in with your password.' };
+    setIsLocked(false);
+    return { success: true };
+  }, []);
+
+  // Lock when returning after a while. Only real backgrounding counts: the
+  // biometric prompt itself makes the app briefly "inactive".
+  useEffect(() => {
+    if (!user || !isBiometricEnabled) return;
+    let leftAt: number | null = null;
+    const sub = AppState.addEventListener('change', state => {
+      if (state === 'background') leftAt = Date.now();
+      else if (state === 'active' && leftAt !== null) {
+        const away = Date.now() - leftAt;
+        leftAt = null;
+        if (away < 0 || away > LOCK_AFTER_MS) setIsLocked(true);
+      }
+    });
+    return () => sub.remove();
+  }, [user, isBiometricEnabled]);
 
   // ── Init: restore session, then refresh the token in the background ─────────
   useEffect(() => {
@@ -125,18 +171,22 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         ]);
         if (!alive) return;
         setIsBiometricAvailable(hasHW && enrolled);
-        setIsBiometricEnabled((await secureGet(KEY_BIO_ENABLED)) === 'true');
+        const bioEnabled = (await secureGet(KEY_BIO_ENABLED)) === 'true';
+        setIsBiometricEnabled(bioEnabled);
 
         const session = await readSession();
         setSessionToken(session?.token ?? null);
         if (session && alive) {
+          setIsLocked(bioEnabled);
           setUser(session.user);
           setIsCloudAccount(!!session.token);
         }
         if (session?.token) {
           // Rolling session; a 401 here triggers the unauthorized handler (logout).
           apiFetch<{ user: User; token: string }>('/api/auth/refresh', { method: 'POST', timeoutMs: 10000 }).then(async ({ data }) => {
-            if (!alive || !data?.token) return;
+            // Ignore a late reply if this session was signed out or replaced meanwhile; applying it
+            // would sign the user back in and skip the lock screen.
+            if (!alive || !data?.token || (await getSessionToken()) !== session.token) return;
             await saveSession({ user: data.user, token: data.token });
             setUser(data.user);
           });
@@ -153,10 +203,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   // Server rejected our token (expired, password changed elsewhere, secret rotated).
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      logout().then(() => toastRef.current('Session expired — please sign in again'));
+      endSession().then(() => toastRef.current('Session expired — please sign in again'));
     });
     return () => setUnauthorizedHandler(null);
-  }, [logout]);
+  }, [endSession]);
 
   // ── Register (requires network so the account can sync) ─────────────────────
   const register = useCallback(async (name: string, email: string, password: string): Promise<AuthResult> => {
@@ -192,13 +242,20 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     if (data?.user) {
       if (cached && cached.id !== data.user.id) await moveUserData(cached.id, data.user.id);
       await cacheLocalUser(data.user, pHash, true);
+      await clearOfflineFailures();
       await startSession({ user: data.user, token: data.token });
       return { success: true };
     }
 
     if (network) {
       if (!cached) return { success: false, error: 'Server unreachable and this account is not saved on this device.' };
-      if (!cachedHashMatches) return { success: false, error: 'Incorrect password' };
+      const wait = await offlineWaitSeconds();
+      if (wait > 0) return { success: false, error: `Too many attempts. Try again in ${wait < 60 ? `${wait} seconds` : `${Math.ceil(wait / 60)} minutes`}.` };
+      if (!cachedHashMatches) {
+        await recordOfflineFailure();
+        return { success: false, error: 'Incorrect password' };
+      }
+      await clearOfflineFailures();
       if (cached.passwordHash !== pHash) await cacheLocalUser(cached, pHash, !!cached.synced);
       const offlineUser: User = { id: cached.id, email: cached.email, name: cached.name, createdAt: cached.createdAt };
       // Keep any existing cloud token so sync resumes once back online.
@@ -226,6 +283,46 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     return { success: false, error: error || 'Login failed' };
   }, [startSession]);
+
+  // ── Emailed codes ───────────────────────────────────────────────────────────
+  const requestPasswordReset = useCallback(async (email: string): Promise<AuthResult> => {
+    const { data, error, network } = await apiFetch('/api/auth/password/forgot', { body: { email: email.trim().toLowerCase() }, timeoutMs: 15000, auth: false });
+    if (data) return { success: true };
+    return { success: false, error: network ? 'You need an internet connection to reset your password.' : error };
+  }, []);
+
+  const resetPassword = useCallback(async (email: string, code: string, password: string): Promise<AuthResult> => {
+    const e = email.trim().toLowerCase();
+    if (password.length < MIN_PASSWORD_LENGTH) return { success: false, error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` };
+    const { data, error, network } = await apiFetch<{ user: User; token: string }>('/api/auth/password/reset', {
+      body: { email: e, code: code.trim(), password }, timeoutMs: 15000, auth: false,
+    });
+    if (!data?.user) return { success: false, error: network ? 'You need an internet connection to reset your password.' : error };
+    await cacheLocalUser(data.user, await hashPassword(e, password), true);
+    await clearOfflineFailures();
+    await startSession({ user: data.user, token: data.token });
+    return { success: true };
+  }, [startSession]);
+
+  const applyUser = useCallback(async (next: User) => {
+    const session = await readSession();
+    if (session?.user.id !== next.id) return;
+    await saveSession({ user: next, token: session.token });
+    setUser(next);
+  }, []);
+
+  const sendEmailCode = useCallback(async (): Promise<AuthResult> => {
+    const { data, error } = await apiFetch<{ user?: User }>('/api/auth/email/code', { method: 'POST', timeoutMs: 25000 });
+    if (data?.user) await applyUser(data.user); // verified on another device in the meantime
+    return data ? { success: true } : { success: false, error };
+  }, [applyUser]);
+
+  const verifyEmail = useCallback(async (code: string): Promise<AuthResult> => {
+    const { data, error } = await apiFetch<{ user: User }>('/api/auth/email/verify', { body: { code: code.trim() }, timeoutMs: 15000 });
+    if (!data?.user) return { success: false, error };
+    await applyUser(data.user);
+    return { success: true };
+  }, [applyUser]);
 
   // ── Biometrics ──────────────────────────────────────────────────────────────
   const loginWithBiometric = useCallback(async (): Promise<AuthResult> => {
@@ -267,6 +364,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
 
     await saveSession({ user: bioUser, token });
+    setIsLocked(false);
     setUser(bioUser);
     setIsCloudAccount(!!token);
     return { success: true };
@@ -347,8 +445,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   return (
     <AuthContext.Provider value={{
-      user, isLoading, isCloudAccount, isBiometricAvailable, isBiometricEnabled, shouldPromptBio, dismissBioPrompt,
+      user, isLoading, isCloudAccount, isBiometricAvailable, isBiometricEnabled, shouldPromptBio, dismissBioPrompt, isLocked, unlock,
       login, register, loginWithBiometric, enableBiometric, disableBiometric, updateProfile, logout,
+      requestPasswordReset, resetPassword, sendEmailCode, verifyEmail,
     }}>
       {children}
     </AuthContext.Provider>

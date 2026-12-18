@@ -35,6 +35,16 @@ export const parseDate = (s: string): Date => {
   return isNaN(d.getTime()) ? new Date() : d;
 };
 
+/** True only for a real calendar date written as YYYY-MM-DD. */
+export const isValidYmd = (s: unknown): s is string => {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  return ymd(parseDate(s)) === s;
+};
+
+/** Whole-rupee amount for tight spaces, e.g. "NRS 2,33,950". */
+export const moneyShort = (n: number): string =>
+  CURRENCY + Math.round(n).toLocaleString(LOCALE, { maximumFractionDigits: 0 });
+
 export const num = (n: number): string => {
   return Number(n).toLocaleString(LOCALE, {
     minimumFractionDigits: 2,

@@ -4,13 +4,14 @@ import {
   Text,
   StyleSheet,
   FlatList,
+  RefreshControl,
   TouchableOpacity,
   TextInput,
 } from 'react-native';
 import { Loan, LoanType } from '../types';
 import { useLoans } from '../context/LoanContext';
 import { useTheme } from '../theme/ThemeContext';
-import { money, fmtDate } from '../utils/formatters';
+import { money, fmtDate, ymd } from '../utils/formatters';
 import { calculateLoanDetails } from '../utils/loanCalculations';
 import {
   Search,
@@ -25,14 +26,22 @@ import {
 
 interface LoanListProps {
   type: LoanType;
+  /** Scrolls away with the list, so the list can use the whole screen. */
+  header?: React.ReactElement;
   onSelectLoan: (loan: Loan) => void;
 }
 
 type StatusFilter = 'all' | 'active' | 'settled';
 
-export const LoanList: React.FC<LoanListProps> = ({ type, onSelectLoan }) => {
-  const { toPayLoans, toReceiveLoans } = useLoans();
+export const LoanList: React.FC<LoanListProps> = ({ type, onSelectLoan, header }) => {
+  const { toPayLoans, toReceiveLoans, syncLoansNow } = useLoans();
   const { theme, themeMode } = useTheme();
+
+  const [refreshing, setRefreshing] = useState(false);
+  const refresh = async () => {
+    setRefreshing(true);
+    try { await syncLoansNow(); } finally { setRefreshing(false); }
+  };
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
@@ -66,6 +75,7 @@ export const LoanList: React.FC<LoanListProps> = ({ type, onSelectLoan }) => {
   const renderLoanCard = ({ item }: { item: Loan }) => {
     const details = calculateLoanDetails(item);
     const isSettled = item.status === 'settled';
+    const isOverdue = !isSettled && !!item.dueDate && item.dueDate < ymd(new Date());
 
     // Calculate percentage paid of original principal
     const percentPaid =
@@ -104,7 +114,7 @@ export const LoanList: React.FC<LoanListProps> = ({ type, onSelectLoan }) => {
               {
                 backgroundColor: isSettled
                   ? 'rgba(16, 185, 129, 0.12)'
-                  : isToPay
+                  : isToPay || isOverdue
                   ? 'rgba(239, 68, 68, 0.12)'
                   : 'rgba(59, 130, 246, 0.12)',
               },
@@ -113,15 +123,15 @@ export const LoanList: React.FC<LoanListProps> = ({ type, onSelectLoan }) => {
             {isSettled ? (
               <CheckCircle2 size={11} color="#10b981" strokeWidth={2.4} style={{ marginRight: 3 }} />
             ) : (
-              <AlertCircle size={11} color={isToPay ? '#ef4444' : '#3b82f6'} strokeWidth={2.4} style={{ marginRight: 3 }} />
+              <AlertCircle size={11} color={isToPay || isOverdue ? '#ef4444' : '#3b82f6'} strokeWidth={2.4} style={{ marginRight: 3 }} />
             )}
             <Text
               style={[
                 styles.statusText,
-                { color: isSettled ? '#10b981' : isToPay ? '#ef4444' : '#3b82f6' },
+                { color: isSettled ? '#10b981' : isToPay || isOverdue ? '#ef4444' : '#3b82f6' },
               ]}
             >
-              {isSettled ? 'Settled' : 'Active'}
+              {isSettled ? 'Settled' : isOverdue ? 'Overdue' : 'Active'}
             </Text>
           </View>
         </View>
@@ -147,12 +157,20 @@ export const LoanList: React.FC<LoanListProps> = ({ type, onSelectLoan }) => {
               {fmtDate(item.startDate)} • {details.elapsedDays}d
             </Text>
           </View>
+
+          {!!item.dueDate && !isSettled && (
+            <View style={[styles.metaPill, { backgroundColor: isOverdue ? 'rgba(239, 68, 68, 0.12)' : isDark ? '#1e293b' : '#f1f5f9' }]}>
+              <Text style={[styles.metaPillText, { color: isOverdue ? theme.expense : theme.muted, fontWeight: isOverdue ? '700' : '400' }]}>
+                {isOverdue ? 'Was due' : 'Due'} {fmtDate(item.dueDate)}
+              </Text>
+            </View>
+          )}
         </View>
 
         {/* Financial Numbers Grid */}
         <View style={[styles.numbersGrid, { backgroundColor: theme.fieldBg }]}>
           <View style={styles.gridCol}>
-            <Text style={[styles.gridLabel, { color: theme.muted }]}>Remaining Principal</Text>
+            <Text style={[styles.gridLabel, { color: theme.muted }]}>Principal left</Text>
             <Text style={[styles.gridVal, { color: theme.text }]} numberOfLines={1}>
               {money(details.remainingPrincipal)}
             </Text>
@@ -220,7 +238,20 @@ export const LoanList: React.FC<LoanListProps> = ({ type, onSelectLoan }) => {
 
   return (
     <View style={styles.root}>
-      {/* Search & Status Filters */}
+      {/* Loans FlatList */}
+      <FlatList
+        data={filteredLoans}
+        keyExtractor={item => item.id}
+        renderItem={renderLoanCard}
+        contentContainerStyle={styles.listContent}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} tintColor={theme.muted} colors={[theme.accent]} />}
+        ListHeaderComponent={
+          <View style={styles.headerBlock}>
+            {header}
+            {/* Search & Status Filters */}
       <View style={styles.controlsRow}>
         <View style={styles.filterRow}>
           {/* Search Input */}
@@ -270,14 +301,8 @@ export const LoanList: React.FC<LoanListProps> = ({ type, onSelectLoan }) => {
           </View>
         </View>
       </View>
-
-      {/* Loans FlatList */}
-      <FlatList
-        data={filteredLoans}
-        keyExtractor={item => item.id}
-        renderItem={renderLoanCard}
-        contentContainerStyle={[styles.listContent, filteredLoans.length === 0 && styles.listEmptyContainer]}
-        showsVerticalScrollIndicator={false}
+          </View>
+        }
         ListEmptyComponent={
           <View style={styles.emptyState}>
             <View style={[styles.emptyIconBox, { backgroundColor: theme.fieldBg }]}>
@@ -294,8 +319,8 @@ export const LoanList: React.FC<LoanListProps> = ({ type, onSelectLoan }) => {
             </Text>
             <Text style={[styles.emptySubtitle, { color: theme.muted }]}>
               {isToPay
-                ? 'Add borrowed loans using the + button below.'
-                : 'Add money you have lent to others using the + button below.'}
+                ? 'Tap + to record money you borrowed.'
+                : 'Tap + to record money you lent.'}
             </Text>
           </View>
         }
@@ -331,6 +356,7 @@ const styles = StyleSheet.create({
   },
   searchInput: {
     flex: 1,
+    minWidth: 0,
     fontSize: 13.5,
     paddingVertical: 0,
   },
@@ -361,15 +387,11 @@ const styles = StyleSheet.create({
   },
   listContent: {
     paddingHorizontal: 0,
-    paddingBottom: 80,
+    paddingBottom: 88,
     gap: 8,
     paddingTop: 4,
   },
-  listEmptyContainer: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  headerBlock: { gap: 8 },
   card: {
     borderRadius: 0,
     padding: 13,
@@ -424,7 +446,7 @@ const styles = StyleSheet.create({
     borderRadius: 0,
   },
   metaPillText: {
-    fontSize: 10,
+    fontSize: 11,
   },
   numbersGrid: {
     flexDirection: 'row',
@@ -438,7 +460,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   gridLabel: {
-    fontSize: 9.5,
+    fontSize: 10,
     fontWeight: '600',
     textTransform: 'uppercase',
     letterSpacing: 0.2,
