@@ -111,4 +111,3 @@ const styles = StyleSheet.create({
   },
 });
 
-// Final release

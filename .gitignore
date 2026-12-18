@@ -29,6 +29,7 @@ yarn-error.*
 # macOS
 .DS_Store
 *.pem
+!certs/certificate.pem
 
 # Environment & Secrets (NEVER commit secrets or credentials)
 .env
@@ -50,4 +51,11 @@ server/.env.*
 *.apk
 *.aab
 
-# Final release
+
+# Signing secrets (OTA code-signing key, Android keystore) — store these in GitHub Secrets
+/keys/
+
+# CI build outputs
+/expo-config.json
+server/updates/*/
+!server/updates/1.0.0/

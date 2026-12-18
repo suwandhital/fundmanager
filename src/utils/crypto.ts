@@ -55,4 +55,3 @@ export const sanitizeAmount = (amountInput: string | number): number | null => {
   return Math.round(parsed * 100) / 100;
 };
 
-// Final release

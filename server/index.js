@@ -1,5 +1,6 @@
 require('dotenv').config();
 const express = require('express');
+const compression = require('compression');
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -7,1148 +8,758 @@ const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const FormData = require('form-data');
 const nodemailer = require('nodemailer');
 const { generateTransactionPDF } = require('./pdfGenerator');
+const ota = require('./ota');
+
+// ─── 1. Configuration ────────────────────────────────────────────────────────
+const MONGO_URI = process.env.MONGO_URI;
+const JWT_SECRET = process.env.JWT_SECRET;
+const PORT = parseInt(process.env.PORT, 10) || 3001;
+const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
+const IS_PROD = process.env.NODE_ENV === 'production';
+const TOKEN_TTL = process.env.JWT_TTL || '30d';
+
+if (!MONGO_URI) {
+  console.error('[FATAL] MONGO_URI is not set.');
+  process.exit(1);
+}
+if (!JWT_SECRET) {
+  console.error('[FATAL] JWT_SECRET is not set.');
+  process.exit(1);
+}
+if (JWT_SECRET.length < 32) {
+  console.warn('[SECURITY] JWT_SECRET is shorter than 32 characters. Rotate it to a long random value.');
+}
+
+// Release info written by CI (latest native build + APK download URL).
+const RELEASE = (() => {
+  const fallback = {
+    appVersion: '1.0.0',
+    runtimeVersion: null,
+    apkUrl: 'https://github.com/suwandhital/fundmanager/releases/latest/download/FundManager.apk',
+    releaseUrl: 'https://github.com/suwandhital/fundmanager/releases/latest',
+    commit: null,
+    builtAt: null,
+  };
+  try {
+    return { ...fallback, ...JSON.parse(fs.readFileSync(path.join(__dirname, 'release.json'), 'utf8')) };
+  } catch {
+    return fallback;
+  }
+})();
 
 const app = express();
-
-// ─── 1. Security Headers & Hardening ─────────────────────────────────────────
 app.disable('x-powered-by');
+app.set('etag', false);
 
+// ─── 2. Security headers ─────────────────────────────────────────────────────
 app.use((req, res, next) => {
-  // Prevent MIME-sniffing
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  // Prevent clickjacking via iframes
   res.setHeader('X-Frame-Options', 'DENY');
-  // Cross-site scripting filter
-  res.setHeader('X-XSS-Protection', '1; mode=block');
-  // Strict Referrer Policy
+  res.setHeader('X-XSS-Protection', '0');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  // Enforce HTTPS
-  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
-  // Restrict sensitive browser APIs
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-  // Content Security Policy
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https:;"
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
   );
   next();
 });
 
-// ─── 2. CORS & Body Parser Limits (DoS Defense) ──────────────────────────────
+// ─── 3. Client IP (Azure App Service puts the real client last in X-Forwarded-For) ──
+function clientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.length) {
+    const last = xff.split(',').pop().trim();
+    // Azure appends "ip:port"; strip the port (IPv4 or [IPv6]:port).
+    const m = last.match(/^\[?([0-9a-fA-F:.]+?)\]?(?::\d+)?$/);
+    if (m) return m[1];
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+// ─── 4. CORS, compression, body parsing ──────────────────────────────────────
+// Native apps send no Origin header and are unaffected. Browsers are limited to our own site.
+const allowedOrigins = new Set(
+  [PUBLIC_URL, ...(process.env.CORS_ORIGINS || '').split(',')]
+    .map(s => s.trim().replace(/\/$/, ''))
+    .filter(Boolean)
+);
+if (!IS_PROD) ['http://localhost:8081', 'http://localhost:19006'].forEach(o => allowedOrigins.add(o));
+
 app.use(
   cors({
-    origin: true,
-    credentials: true,
+    origin: (origin, cb) => cb(null, !origin || allowedOrigins.has(origin)),
+    credentials: false,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: [
-      'Content-Type',
-      'Authorization',
-      'expo-platform',
-      'expo-runtime-version',
-      'expo-protocol-version',
-      'expo-current-update-id',
-      'expo-sfv-version',
-    ],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    maxAge: 86400,
   })
 );
 
-// Limit JSON payload to 500KB to prevent memory exhaustion DoS attacks
-app.use(express.json({ limit: '500kb' }));
+// Don't compress OTA assets (bundles are fetched once and cached; hbc is already compact).
+app.use(compression({ filter: (req, res) => !req.path.startsWith('/api/assets') && compression.filter(req, res) }));
+app.use(express.json({ limit: '1mb' }));
 
-// Recursive NoSQL injection defense (strips keys starting with $ or containing .)
-function sanitizeNoSql(obj) {
-  if (!obj || typeof obj !== 'object') return;
+function sanitizeNoSql(obj, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 10) return;
   for (const key of Object.keys(obj)) {
-    if (key.startsWith('$') || key.includes('.')) {
-      delete obj[key];
-    } else if (typeof obj[key] === 'object') {
-      sanitizeNoSql(obj[key]);
-    }
+    if (key.startsWith('$') || key.includes('.') || key === '__proto__' || key === 'constructor') delete obj[key];
+    else if (typeof obj[key] === 'object') sanitizeNoSql(obj[key], depth + 1);
   }
 }
-
 app.use((req, res, next) => {
   if (req.body) sanitizeNoSql(req.body);
-  if (req.query) sanitizeNoSql(req.query);
-  if (req.params) sanitizeNoSql(req.params);
   next();
 });
 
-// ─── 3. In-Memory Sliding-Window Rate Limiter ────────────────────────────────
-function createRateLimiter({ windowMs, maxRequests, message }) {
+// ─── 5. Rate limiting (in-memory, fixed window) ──────────────────────────────
+function createRateLimiter({ windowMs, max, message, key = clientIp }) {
   const hits = new Map();
-
-  // Periodic cleanup every 5 minutes to prevent memory leaks
   setInterval(() => {
     const now = Date.now();
-    for (const [ip, record] of hits.entries()) {
-      if (now - record.resetTime > windowMs) {
-        hits.delete(ip);
-      }
-    }
-  }, 300000).unref();
+    for (const [k, r] of hits) if (now > r.resetTime) hits.delete(k);
+  }, 60000).unref();
 
   return (req, res, next) => {
-    const ip =
-      req.headers['x-forwarded-for']?.split(',')[0]?.trim() ||
-      req.socket.remoteAddress ||
-      'unknown';
+    const k = key(req);
     const now = Date.now();
-    const record = hits.get(ip) || { count: 0, resetTime: now + windowMs };
-
-    if (now > record.resetTime) {
-      record.count = 1;
-      record.resetTime = now + windowMs;
-    } else {
-      record.count += 1;
+    let r = hits.get(k);
+    if (!r || now > r.resetTime) {
+      r = { count: 0, resetTime: now + windowMs };
+      hits.set(k, r);
     }
-    hits.set(ip, record);
-
-    if (record.count > maxRequests) {
-      const retryAfter = Math.ceil((record.resetTime - now) / 1000);
-      res.setHeader('Retry-After', retryAfter);
-      return res.status(429).json({
-        error: message || 'Too many requests. Please try again later.',
-      });
+    r.count += 1;
+    if (r.count > max) {
+      res.setHeader('Retry-After', Math.ceil((r.resetTime - now) / 1000));
+      return res.status(429).json({ error: message || 'Too many requests. Please try again later.' });
     }
     next();
   };
 }
 
-// Strict limiter for authentication endpoints (prevents brute-force)
-const authLimiter = createRateLimiter({
-  windowMs: 15 * 60 * 1000,
-  maxRequests: 15,
-  message: 'Too many authentication attempts. Please try again in 15 minutes.',
+const authLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 20, message: 'Too many attempts. Please try again in 15 minutes.' });
+const apiLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 300, message: 'API rate limit exceeded. Please slow down.' });
+const otaLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
+const emailLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  max: 5,
+  message: 'You can email at most 5 statements per hour.',
+  key: req => `u:${req.user?.id || clientIp(req)}`,
 });
 
-// General limiter for transactions and sync
-const apiLimiter = createRateLimiter({
-  windowMs: 60 * 1000,
-  maxRequests: 120,
-  message: 'API rate limit exceeded. Please slow down.',
-});
-
-// ─── 4. Input Sanitization & Defense ─────────────────────────────────────────
-function sanitizeString(val, maxLen = 200) {
+// ─── 6. Validation helpers ───────────────────────────────────────────────────
+function cleanStr(val, maxLen = 200) {
   if (typeof val !== 'string') return '';
   return val.replace(/[\x00-\x1F\x7F]/g, '').trim().slice(0, maxLen);
 }
+const isValidEmail = e => typeof e === 'string' && e.length <= 120 && /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,}$/.test(e);
+const isYmd = d => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d);
+const money = n => Math.round(Number(n) * 100) / 100;
+const isMoney = n => Number.isFinite(Number(n)) && Number(n) > 0 && Number(n) < 1e12;
+const ts = (n, fallback) => (Number.isFinite(Number(n)) && Number(n) > 0 ? Math.floor(Number(n)) : fallback);
+const escapeHtml = s =>
+  String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
-function isValidEmail(email) {
-  if (typeof email !== 'string') return false;
-  return /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(email.trim());
-}
-
-// Compute dynamic dummy bcrypt hash at startup for constant-time comparisons without hardcoded secrets
+const MIN_PASSWORD = 8;
 const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(32).toString('hex'), 10);
 
-// ─── 5. Configuration & Environment Security ─────────────────────────────────
-const MONGO_URI = process.env.MONGO_URI;
-const JWT_SECRET = process.env.JWT_SECRET;
-const PORT = parseInt(process.env.PORT, 10) || 3001;
+// ─── 7. Models ───────────────────────────────────────────────────────────────
+mongoose.set('autoIndex', false); // indexes are built explicitly after the startup migration
 
-// Strict environment validation — refuse to run if critical secrets are missing
-if (!MONGO_URI) {
-  console.error('❌ [FATAL CONFIG ERROR] MONGO_URI environment variable is not defined.');
-  console.error('Please configure MONGO_URI in your environment or server/.env file.');
-  process.exit(1);
-}
-
-if (!JWT_SECRET) {
-  console.error('❌ [FATAL CONFIG ERROR] JWT_SECRET environment variable is not defined.');
-  console.error('Please configure JWT_SECRET in your environment or server/.env file.');
-  process.exit(1);
-}
-
-// ─── 6. Schemas & Models ─────────────────────────────────────────────────────
 const userSchema = new mongoose.Schema({
-  email: { type: String, required: true, unique: true, lowercase: true, trim: true, index: true },
-  name:  { type: String, required: true, trim: true },
+  email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+  name: { type: String, required: true, trim: true },
   passwordHash: { type: String, required: true },
   biometricSecret: { type: String, default: '' },
+  tokenVersion: { type: Number, default: 0 },
   createdAt: { type: Date, default: Date.now },
 });
-
 const User = mongoose.model('User', userSchema);
 
 const transactionSchema = new mongoose.Schema({
-  userId: { type: String, required: true, index: true },
-  userEmail: { type: String, default: '', lowercase: true, trim: true, index: true },
+  userId: { type: String, required: true },
+  userEmail: { type: String, default: '' }, // legacy only; never used for scoping
   txId: { type: String, required: true },
-  type: { type: String, required: true, enum: ['income', 'expense'] },
-  amount: { type: Number, required: true },
-  note: { type: String, default: '', maxlength: 120 },
-  category: { type: String, required: true, maxlength: 40 },
-  date: { type: String, required: true },
-  createdAt: { type: Number, required: true },
-  updatedAt: { type: Number, required: true },
-  time: { type: Number, required: true },
+  type: { type: String, enum: ['income', 'expense'] },
+  amount: Number,
+  note: { type: String, default: '' },
+  category: String,
+  date: String,
+  createdAt: Number,
+  updatedAt: Number,
+  time: Number,
+  deleted: { type: Boolean, default: false },
+  syncedAt: { type: Number, default: 0 }, // server clock, used for incremental pulls
 });
+transactionSchema.index({ userId: 1, txId: 1 }, { unique: true });
+transactionSchema.index({ userId: 1, syncedAt: 1 });
+const Tx = mongoose.model('Transaction', transactionSchema);
 
-transactionSchema.index({ userId: 1, txId: 1 });
-transactionSchema.index({ userEmail: 1, txId: 1 });
-transactionSchema.index({ userId: 1, time: -1 });
-transactionSchema.index({ userEmail: 1, time: -1 });
-const ServerTransaction = mongoose.model('Transaction', transactionSchema);
-
-const loanPaymentSchema = new mongoose.Schema({
-  id: { type: String, required: true },
-  loanId: { type: String, default: '' },
-  date: { type: String, required: true },
-  amount: { type: Number, required: true },
-  type: { type: String, required: true, enum: ['interest', 'principal', 'both'] },
-  principalPaid: { type: Number, default: 0 },
-  interestPaid: { type: Number, default: 0 },
-  note: { type: String, default: '', maxlength: 120 },
-  createdAt: { type: Number, required: true },
-});
-
+const loanPaymentSchema = new mongoose.Schema(
+  {
+    id: String, loanId: String, date: String, amount: Number,
+    type: { type: String, enum: ['interest', 'principal', 'both'] },
+    principalPaid: Number, interestPaid: Number, note: String, createdAt: Number,
+  },
+  { _id: false }
+);
 const loanSchema = new mongoose.Schema({
-  userId: { type: String, required: true, index: true },
-  userEmail: { type: String, default: '', lowercase: true, trim: true, index: true },
+  userId: { type: String, required: true },
+  userEmail: { type: String, default: '' },
   loanId: { type: String, required: true },
-  type: { type: String, required: true, enum: ['to_pay', 'to_receive'] },
-  person: { type: String, required: true, maxlength: 60 },
-  phone: { type: String, default: '', maxlength: 30 },
-  principal: { type: Number, required: true },
-  startDate: { type: String, required: true },
+  type: { type: String, enum: ['to_pay', 'to_receive'] },
+  person: String,
+  phone: { type: String, default: '' },
+  principal: Number,
+  startDate: String,
   dueDate: { type: String, default: '' },
   interestRate: { type: Number, default: 0 },
-  interestType: { type: String, required: true, enum: ['none', 'monthly', 'yearly'] },
-  note: { type: String, default: '', maxlength: 200 },
+  interestType: { type: String, enum: ['none', 'monthly', 'yearly'] },
+  note: { type: String, default: '' },
   payments: [loanPaymentSchema],
-  status: { type: String, default: 'active', enum: ['active', 'settled'] },
-  createdAt: { type: Number, required: true },
-  updatedAt: { type: Number, required: true },
+  status: { type: String, enum: ['active', 'settled'], default: 'active' },
+  createdAt: Number,
+  updatedAt: Number,
+  deleted: { type: Boolean, default: false },
+  syncedAt: { type: Number, default: 0 },
 });
+loanSchema.index({ userId: 1, loanId: 1 }, { unique: true });
+loanSchema.index({ userId: 1, syncedAt: 1 });
+const Loan = mongoose.model('Loan', loanSchema);
 
-loanSchema.index({ userId: 1, loanId: 1 });
-loanSchema.index({ userEmail: 1, loanId: 1 });
-loanSchema.index({ userId: 1, createdAt: -1 });
-loanSchema.index({ userEmail: 1, createdAt: -1 });
-const ServerLoan = mongoose.model('Loan', loanSchema);
+// ─── 8. One-time, idempotent data migration ──────────────────────────────────
+// Older versions scoped data by userId OR email. We now scope strictly by the
+// Mongo user id, so re-home legacy records and drop duplicates before the
+// unique indexes are built.
+async function migrate() {
+  const OBJECT_ID = /^[a-f0-9]{24}$/;
+  for (const [Model, idField] of [[Tx, 'txId'], [Loan, 'loanId']]) {
+    const legacyEmails = await Model.distinct('userEmail', { userId: { $not: OBJECT_ID }, userEmail: { $ne: '' } });
+    for (const email of legacyEmails) {
+      const u = await User.findOne({ email }, { _id: 1 }).lean();
+      if (u) await Model.updateMany({ userEmail: email, userId: { $not: OBJECT_ID } }, { $set: { userId: u._id.toString() } });
+    }
 
-// ─── 7. MongoDB Connection ───────────────────────────────────────────────────
-mongoose
-  .connect(MONGO_URI)
-  .then(() => console.log('✅ Connected to MongoDB Atlas'))
-  .catch(err => {
-    const safeMsg = (err.message || '').replace(/:([^:@]+)@/, ':***@');
-    console.error('❌ MongoDB connection error:', safeMsg);
-    process.exit(1);
-  });
+    const dupes = await Model.aggregate([
+      { $sort: { updatedAt: -1 } },
+      { $group: { _id: { u: '$userId', i: `$${idField}` }, ids: { $push: '$_id' }, n: { $sum: 1 } } },
+      { $match: { n: { $gt: 1 } } },
+    ]).allowDiskUse(true);
+    const toDelete = dupes.flatMap(d => d.ids.slice(1));
+    if (toDelete.length) await Model.deleteMany({ _id: { $in: toDelete } });
 
-// ─── 8. Auth Helpers & Middleware ────────────────────────────────────────────
-const makeToken = (user) =>
-  jwt.sign(
-    { id: user._id.toString(), email: user.email },
-    JWT_SECRET,
-    { algorithm: 'HS256', expiresIn: '60d' }
-  );
+    await Model.updateMany({ syncedAt: { $exists: false } }, [{ $set: { syncedAt: { $ifNull: ['$updatedAt', 0] } } }], { updatePipeline: true });
+    await Model.syncIndexes();
+    if (toDelete.length) console.log(`[Migrate] ${Model.modelName}: removed ${toDelete.length} duplicates`);
+  }
+  await User.syncIndexes();
+}
 
-const sanitizeUser = (u) => ({
+// ─── 9. Auth ─────────────────────────────────────────────────────────────────
+const makeToken = user =>
+  jwt.sign({ id: user._id.toString(), tv: user.tokenVersion || 0 }, JWT_SECRET, { algorithm: 'HS256', expiresIn: TOKEN_TTL });
+
+const publicUser = u => ({
   id: u._id.toString(),
   email: u.email,
   name: u.name,
-  createdAt: u.createdAt ? (u.createdAt.getTime ? u.createdAt.getTime() : new Date(u.createdAt).getTime()) : Date.now(),
+  createdAt: u.createdAt ? new Date(u.createdAt).getTime() : Date.now(),
 });
 
-// Protect sensitive endpoints: require verified JWT
-const requireAuth = (req, res, next) => {
-  const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Authentication required. Missing Bearer token.' });
-  }
-
-  const token = authHeader.slice(7).trim();
-  if (!token || token === 'local_token' || token === 'bio_offline_token') {
-    return res.status(401).json({ error: 'Please log in to connect to cloud.' });
-  }
-
+async function requireAuth(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!token) return res.status(401).json({ error: 'Authentication required.' });
   try {
     const payload = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
-    req.user = payload; // { id, email }
+    const user = await User.findById(payload.id, { email: 1, name: 1, tokenVersion: 1, createdAt: 1 }).lean();
+    if (!user || (payload.tv || 0) !== (user.tokenVersion || 0)) {
+      return res.status(401).json({ error: 'Session expired. Please log in again.' });
+    }
+    req.user = { id: user._id.toString(), email: user.email, name: user.name, doc: user };
     next();
   } catch {
-    return res.status(401).json({ error: 'Session expired or invalid token. Please log in again.' });
+    return res.status(401).json({ error: 'Session expired. Please log in again.' });
   }
-};
+}
 
-// ─── 9. Public Routes & Portal ───────────────────────────────────────────────
-app.use(express.static(path.join(__dirname, 'public')));
+// ─── 10. Public routes & landing page ────────────────────────────────────────
+app.use(express.static(path.join(__dirname, 'public'), { maxAge: IS_PROD ? '1h' : 0, index: 'index.html' }));
 
-// Root welcome / Minimal landing page
-app.get('/', (req, res) => {
-  if (req.headers.accept && req.headers.accept.includes('application/json') && !req.headers.accept.includes('text/html')) {
-    return res.json({
-      name: "Suwan's FundManager API",
-      status: 'online',
-      version: '1.0.0',
-      runtime: `Node.js ${process.version}`,
-      cloud: 'Azure App Service',
-      security: 'TLS 1.3 / JWT / Rate-Limited',
-      time: new Date().toISOString(),
-    });
-  }
-  const indexPath = path.join(__dirname, 'public', 'index.html');
-  if (fs.existsSync(indexPath)) {
-    return res.sendFile(indexPath);
-  }
-  res.json({
-    name: "Suwan's FundManager API",
-    status: 'online',
-    version: '1.0.0',
-    runtime: `Node.js ${process.version}`,
-    cloud: 'Azure App Service',
-    time: new Date().toISOString(),
-  });
-});
+app.get(['/download/apk', '/download/FundManager.apk'], (req, res) => res.redirect(302, RELEASE.apkUrl));
 
-// Direct APK Download endpoint
-app.get(['/download/apk', '/download/FundManager.apk'], (req, res) => {
-  const localApk = path.join(__dirname, 'public', 'FundManager.apk');
-  if (fs.existsSync(localApk)) {
-    return res.download(localApk, 'FundManager.apk');
-  }
-  res.redirect('https://github.com/suwandhital/fundmanager/releases/latest/download/FundManager.apk');
-});
-
-// Health check
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, time: new Date().toISOString() });
+  const dbUp = mongoose.connection.readyState === 1;
+  res.status(dbUp ? 200 : 503).json({ ok: dbUp, time: new Date().toISOString(), commit: RELEASE.commit });
 });
 
-// Version & OTA metadata endpoint
 app.get('/api/version', (req, res) => {
+  res.setHeader('cache-control', 'public, max-age=60');
   res.json({
     name: "Suwan's FundManager",
-    version: '1.0.0',
-    otaEnabled: true,
-    latestApkUrl: 'https://github.com/suwandhital/fundmanager/releases/latest',
+    appVersion: RELEASE.appVersion,
+    runtimeVersion: RELEASE.runtimeVersion,
+    versionCode: RELEASE.versionCode || null,
+    apkUrl: RELEASE.apkUrl,
+    releaseUrl: RELEASE.releaseUrl,
+    commit: RELEASE.commit,
+    builtAt: RELEASE.builtAt,
+    otaRuntimes: ota.availableRuntimes(),
   });
 });
 
-// ─── 10. Authentication Routes ───────────────────────────────────────────────
-
-// Register (Rate-Limited, Strict Validation)
+// ─── 11. Account routes ──────────────────────────────────────────────────────
 app.post('/api/auth/register', authLimiter, async (req, res) => {
   try {
-    const rawName = sanitizeString(req.body.name, 60);
-    const rawEmail = sanitizeString(req.body.email, 120).toLowerCase();
-    const rawPassword = typeof req.body.password === 'string' ? req.body.password : '';
+    const name = cleanStr(req.body.name, 60);
+    const email = cleanStr(req.body.email, 120).toLowerCase();
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
 
-    if (!rawName || !rawEmail || !rawPassword) {
-      return res.status(400).json({ error: 'Name, email, and password are required' });
+    if (!name || !email || !password) return res.status(400).json({ error: 'Name, email, and password are required' });
+    if (!isValidEmail(email)) return res.status(400).json({ error: 'Invalid email address' });
+    if (password.length < MIN_PASSWORD || password.length > 128) {
+      return res.status(400).json({ error: `Password must be ${MIN_PASSWORD}–128 characters` });
     }
-    if (rawPassword.length < 4 || rawPassword.length > 100) {
-      return res.status(400).json({ error: 'Password must be between 4 and 100 characters' });
-    }
-    if (!isValidEmail(rawEmail)) {
-      return res.status(400).json({ error: 'Invalid email address format' });
-    }
+    if (await User.exists({ email })) return res.status(409).json({ error: 'An account with this email already exists' });
 
-    let user = await User.findOne({ email: rawEmail });
-    if (user) {
-      const valid = await bcrypt.compare(rawPassword, user.passwordHash);
-      if (valid) {
-        return res.json({ user: sanitizeUser(user), token: makeToken(user) });
-      }
-      return res.status(409).json({ error: 'An account with this email already exists' });
-    }
-
-    const passwordHash = await bcrypt.hash(rawPassword, 10);
-    user = await User.create({ name: rawName, email: rawEmail, passwordHash });
-    console.log(`[API] ✅ Registered user: ${user._id} (${user.email})`);
-
-    res.status(201).json({ user: sanitizeUser(user), token: makeToken(user) });
+    const user = await User.create({ name, email, passwordHash: await bcrypt.hash(password, 12) });
+    console.log(`[Auth] Registered user ${user._id}`);
+    res.status(201).json({ user: publicUser(user), token: makeToken(user) });
   } catch (err) {
-    console.error('Register error:', err.message);
+    if (err?.code === 11000) return res.status(409).json({ error: 'An account with this email already exists' });
+    console.error('[Auth] Register error:', err.message);
     res.status(500).json({ error: 'Registration failed. Please try again.' });
   }
 });
 
-// Login (Rate-Limited, Timing-Attack Resistant)
 app.post('/api/auth/login', authLimiter, async (req, res) => {
   try {
-    const rawEmail = sanitizeString(req.body.email, 120).toLowerCase();
-    const rawPassword = typeof req.body.password === 'string' ? req.body.password : '';
+    const email = cleanStr(req.body.email, 120).toLowerCase();
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+    if (!email || !password) return res.status(400).json({ error: 'Email and password are required' });
 
-    if (!rawEmail || !rawPassword) {
-      return res.status(400).json({ error: 'Email and password are required' });
-    }
+    const user = await User.findOne({ email });
+    const valid = await bcrypt.compare(password, user ? user.passwordHash : DUMMY_HASH);
+    if (!user || !valid) return res.status(401).json({ error: 'Invalid email or password', code: 'INVALID_CREDENTIALS' });
 
-    const user = await User.findOne({ email: rawEmail });
-
-    // Timing-attack defense: compare against dummy hash if user not found
-    if (!user) {
-      await bcrypt.compare(rawPassword, DUMMY_HASH);
-      return res.status(401).json({ error: 'Account not found. Please register first.' });
-    }
-
-    const valid = await bcrypt.compare(rawPassword, user.passwordHash);
-    if (!valid) {
-      return res.status(401).json({ error: 'Incorrect password' });
-    }
-
-    console.log(`[API] ✅ Logged in user: ${user._id} (${user.email})`);
-    res.json({ user: sanitizeUser(user), token: makeToken(user) });
+    res.json({ user: publicUser(user), token: makeToken(user) });
   } catch (err) {
-    console.error('Login error:', err.message);
+    console.error('[Auth] Login error:', err.message);
     res.status(500).json({ error: 'Login failed. Please try again.' });
   }
 });
 
-// Update Profile (Authenticated, Self-Scoped Only)
+// Rolling session: exchange a still-valid token for a fresh one.
+app.post('/api/auth/refresh', apiLimiter, requireAuth, (req, res) => {
+  res.json({ user: publicUser(req.user.doc), token: makeToken(req.user.doc) });
+});
+
 const handleProfileUpdate = async (req, res) => {
   try {
-    const authUserId = req.user.id;
-    const user = await User.findById(authUserId);
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    const rawName = sanitizeString(req.body.name, 60);
-    const rawNewEmail = sanitizeString(req.body.newEmail, 120).toLowerCase();
-    const rawPassword = typeof req.body.password === 'string' ? req.body.password : '';
-
-    if (rawName) {
-      user.name = rawName;
-    }
-    if (rawNewEmail && rawNewEmail !== user.email) {
-      if (!isValidEmail(rawNewEmail)) {
-        return res.status(400).json({ error: 'Invalid new email format' });
-      }
-      const existing = await User.findOne({ email: rawNewEmail });
-      if (existing && existing._id.toString() !== user._id.toString()) {
-        return res.status(409).json({ error: 'Email already in use by another account' });
-      }
-      user.email = rawNewEmail;
-    }
-    if (rawPassword && rawPassword.length >= 4) {
-      user.passwordHash = await bcrypt.hash(rawPassword, 10);
-    }
-
-    await user.save();
-    console.log(`[API] ✅ Updated profile for user: ${user._id} (${user.email})`);
-    res.json({ success: true, user: sanitizeUser(user), token: makeToken(user) });
-  } catch (err) {
-    console.error('Update profile error:', err.message);
-    res.status(500).json({ error: 'Failed to update profile' });
-  }
-};
-
-app.put('/api/auth/profile', apiLimiter, requireAuth, handleProfileUpdate);
-app.post('/api/auth/profile', apiLimiter, requireAuth, handleProfileUpdate);
-
-// Register Biometric Secret for Device (Authenticated)
-app.post('/api/auth/biometric/register', apiLimiter, requireAuth, async (req, res) => {
-  try {
-    const rawSecret = sanitizeString(req.body.biometricSecret, 128);
-    if (!rawSecret || rawSecret.length < 12) {
-      return res.status(400).json({ error: 'Valid biometric secret required' });
-    }
     const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ error: 'User not found' });
 
-    user.biometricSecret = await bcrypt.hash(rawSecret, 10);
+    const name = cleanStr(req.body.name, 60);
+    const newEmail = cleanStr(req.body.newEmail, 120).toLowerCase();
+    const newPassword = typeof req.body.password === 'string' ? req.body.password : '';
+    const currentPassword = typeof req.body.currentPassword === 'string' ? req.body.currentPassword : '';
+    const changingEmail = !!newEmail && newEmail !== user.email;
+    const changingPassword = !!newPassword;
+
+    // Sensitive changes require re-entering the current password (stolen-token protection).
+    if ((changingEmail || changingPassword) && !(await bcrypt.compare(currentPassword, user.passwordHash))) {
+      return res.status(403).json({ error: 'Current password is incorrect', code: 'BAD_CURRENT_PASSWORD' });
+    }
+
+    if (name) user.name = name;
+    if (changingEmail) {
+      if (!isValidEmail(newEmail)) return res.status(400).json({ error: 'Invalid new email address' });
+      if (await User.exists({ email: newEmail, _id: { $ne: user._id } })) {
+        return res.status(409).json({ error: 'Email already in use by another account' });
+      }
+      user.email = newEmail;
+    }
+    if (changingPassword) {
+      if (newPassword.length < MIN_PASSWORD || newPassword.length > 128) {
+        return res.status(400).json({ error: `Password must be ${MIN_PASSWORD}–128 characters` });
+      }
+      user.passwordHash = await bcrypt.hash(newPassword, 12);
+    }
+    if (changingEmail || changingPassword) {
+      user.tokenVersion = (user.tokenVersion || 0) + 1; // signs out every other device
+      user.biometricSecret = '';
+    }
+
     await user.save();
-    console.log(`[API] 🔐 Biometric secret registered for user: ${user._id} (${user.email})`);
+    res.json({ success: true, user: publicUser(user), token: makeToken(user) });
+  } catch (err) {
+    console.error('[Auth] Profile update error:', err.message);
+    res.status(500).json({ error: 'Failed to update profile' });
+  }
+};
+app.put('/api/auth/profile', apiLimiter, requireAuth, handleProfileUpdate);
+app.post('/api/auth/profile', apiLimiter, requireAuth, handleProfileUpdate);
+
+app.post('/api/auth/biometric/register', apiLimiter, requireAuth, async (req, res) => {
+  try {
+    const secret = cleanStr(req.body.biometricSecret, 256);
+    if (secret.length < 32) return res.status(400).json({ error: 'Valid biometric secret required' });
+    await User.updateOne({ _id: req.user.id }, { $set: { biometricSecret: await bcrypt.hash(secret, 10) } });
     res.json({ success: true });
   } catch (err) {
-    console.error('Biometric register error:', err.message);
+    console.error('[Auth] Biometric register error:', err.message);
     res.status(500).json({ error: 'Failed to register biometric' });
   }
 });
 
-// Biometric Cloud Login (Issues fresh JWT for verified device sensor unlock)
 app.post('/api/auth/biometric/login', authLimiter, async (req, res) => {
   try {
-    const rawEmail = sanitizeString(req.body.email, 120).toLowerCase();
-    const rawSecret = sanitizeString(req.body.biometricSecret, 128);
+    const email = cleanStr(req.body.email, 120).toLowerCase();
+    const secret = cleanStr(req.body.biometricSecret, 256);
+    if (!email || !secret) return res.status(400).json({ error: 'Email and biometric secret required' });
 
-    if (!rawEmail || !rawSecret) {
-      return res.status(400).json({ error: 'Email and biometric secret required' });
+    const user = await User.findOne({ email });
+    const valid = await bcrypt.compare(secret, user?.biometricSecret || DUMMY_HASH);
+    if (!user || !user.biometricSecret || !valid) {
+      return res.status(401).json({ error: 'Biometric login is not valid for this account. Please sign in with your password.' });
     }
-
-    const user = await User.findOne({ email: rawEmail });
-    if (!user || !user.biometricSecret) {
-      // If user exists but hasn't registered secret on server, check if secret matches
-      return res.status(401).json({ error: 'Biometric login not enrolled on server for this account' });
-    }
-
-    const valid = await bcrypt.compare(rawSecret, user.biometricSecret);
-    if (!valid) {
-      return res.status(401).json({ error: 'Invalid biometric credential' });
-    }
-
-    console.log(`[API] 🔐 Biometric login verified for: ${user._id} (${user.email})`);
-    res.json({ user: sanitizeUser(user), token: makeToken(user) });
+    res.json({ user: publicUser(user), token: makeToken(user) });
   } catch (err) {
-    console.error('Biometric login error:', err.message);
+    console.error('[Auth] Biometric login error:', err.message);
     res.status(500).json({ error: 'Biometric login failed' });
   }
 });
 
-// ─── 11. Transaction Routes (JWT Protected & IDOR Defended) ─────────────────
+// ─── 12. Sync engine (transactions & loans share one implementation) ─────────
+// Protocol:
+//   GET  <list>?since=<serverMs>  -> { items, deleted: [ids], serverTime }
+//   POST <sync> { items, deletedIds } -> { accepted: [{id, updatedAt}], deleted: [ids], newer: [items], serverTime }
+// Conflict rule: last-writer-wins on the client's updatedAt; deletions are
+// permanent tombstones so they propagate to every device.
+const MAX_BATCH = 500;
 
-// Fetch user transactions (Strictly scoped to authenticated user)
-app.get('/api/transactions', apiLimiter, requireAuth, async (req, res) => {
-  try {
-    const authUserId = req.user.id;
-    const authEmail = req.user.email.toLowerCase().trim();
-
-    // Query is strictly bounded to the authenticated caller's identity
-    const query = {
-      $or: [{ userId: authUserId }, { userEmail: authEmail }],
+const TX_SPEC = {
+  Model: Tx,
+  idField: 'txId',
+  listKey: 'transactions',
+  clean(t) {
+    const id = cleanStr(t.id, 64);
+    if (!id || !isMoney(t.amount) || !isYmd(t.date)) return null;
+    const now = Date.now();
+    const createdAt = ts(t.createdAt, now);
+    return {
+      txId: id,
+      type: t.type === 'income' ? 'income' : 'expense',
+      amount: money(t.amount),
+      note: cleanStr(t.note || '', 120),
+      category: cleanStr(t.category || 'Other', 40) || 'Other',
+      date: t.date,
+      createdAt,
+      updatedAt: ts(t.updatedAt, now),
+      time: ts(t.time, createdAt),
     };
+  },
+  toClient: d => ({
+    id: d.txId, type: d.type, amount: d.amount, note: d.note || '', category: d.category, date: d.date,
+    createdAt: d.createdAt, updatedAt: d.updatedAt, time: d.time, synced: true,
+  }),
+};
 
-    const docs = await ServerTransaction.find(query).sort({ time: -1 }).limit(2000).lean();
-    const transactions = docs.map(d => ({
-      id: d.txId,
-      type: d.type,
-      amount: d.amount,
-      note: d.note || '',
-      category: d.category,
-      date: d.date,
-      createdAt: d.createdAt,
-      updatedAt: d.updatedAt,
-      time: d.time,
-      synced: true,
-    }));
-
-    res.json({ transactions });
-  } catch (err) {
-    console.error('Get transactions error:', err.message);
-    res.status(500).json({ error: 'Failed to fetch transactions' });
-  }
-});
-
-// Delete transaction (Strictly scoped to authenticated user)
-app.delete('/api/transactions/:txId', apiLimiter, requireAuth, async (req, res) => {
-  try {
-    const cleanTxId = sanitizeString(req.params.txId, 64);
-    if (!cleanTxId) return res.status(400).json({ error: 'Valid txId required' });
-
-    const authUserId = req.user.id;
-    const authEmail = req.user.email.toLowerCase().trim();
-
-    const query = {
-      txId: cleanTxId,
-      $or: [{ userId: authUserId }, { userEmail: authEmail }],
+const LOAN_SPEC = {
+  Model: Loan,
+  idField: 'loanId',
+  listKey: 'loans',
+  clean(l) {
+    const id = cleanStr(l.id, 64);
+    const person = cleanStr(l.person, 60);
+    if (!id || !person || !isMoney(l.principal) || !isYmd(l.startDate)) return null;
+    const now = Date.now();
+    const rate = Number(l.interestRate);
+    const payments = (Array.isArray(l.payments) ? l.payments.slice(0, 1000) : [])
+      .filter(p => p && typeof p === 'object' && isMoney(p.amount))
+      .map(p => ({
+        id: cleanStr(p.id, 64) || crypto.randomUUID(),
+        loanId: id,
+        date: isYmd(p.date) ? p.date : new Date().toISOString().slice(0, 10),
+        amount: money(p.amount),
+        type: ['interest', 'principal', 'both'].includes(p.type) ? p.type : 'principal',
+        principalPaid: Math.max(0, money(p.principalPaid || 0) || 0),
+        interestPaid: Math.max(0, money(p.interestPaid || 0) || 0),
+        note: cleanStr(p.note || '', 120),
+        createdAt: ts(p.createdAt, now),
+      }));
+    return {
+      loanId: id,
+      type: l.type === 'to_receive' ? 'to_receive' : 'to_pay',
+      person,
+      phone: cleanStr(l.phone || '', 30),
+      principal: money(l.principal),
+      startDate: l.startDate,
+      dueDate: isYmd(l.dueDate) ? l.dueDate : '',
+      interestRate: Number.isFinite(rate) && rate >= 0 && rate <= 1000 ? rate : 0,
+      interestType: ['monthly', 'yearly'].includes(l.interestType) ? l.interestType : 'none',
+      note: cleanStr(l.note || '', 200),
+      payments,
+      status: l.status === 'settled' ? 'settled' : 'active',
+      createdAt: ts(l.createdAt, now),
+      updatedAt: ts(l.updatedAt, now),
     };
+  },
+  toClient: d => ({
+    id: d.loanId, type: d.type, person: d.person, phone: d.phone || '', principal: d.principal,
+    startDate: d.startDate, dueDate: d.dueDate || '', interestRate: d.interestRate || 0,
+    interestType: d.interestType || 'none', note: d.note || '',
+    payments: (d.payments || []).map(p => ({ ...p, loanId: d.loanId })),
+    status: d.status || 'active', createdAt: d.createdAt, updatedAt: d.updatedAt, synced: true,
+  }),
+};
 
-    const result = await ServerTransaction.deleteMany(query);
-    console.log(`[API] Deleted transaction ${cleanTxId} for user ${authEmail}: count=${result.deletedCount}`);
-    res.json({ success: true, deletedCount: result.deletedCount });
-  } catch (err) {
-    console.error('Delete transaction error:', err.message);
-    res.status(500).json({ error: 'Failed to delete transaction' });
-  }
-});
+function listHandler(spec) {
+  return async (req, res) => {
+    try {
+      // Overlap the cursor slightly so writes racing with this read are never missed.
+      const serverTime = Date.now() - 5000;
+      const since = Number(req.query.since);
+      const query = { userId: req.user.id };
+      if (Number.isFinite(since) && since > 0) query.syncedAt = { $gt: since };
 
-// Sync transactions (Strictly scoped & validated)
-app.post('/api/sync', apiLimiter, requireAuth, async (req, res) => {
-  try {
-    const { transactions: incoming } = req.body;
-    const authUserId = req.user.id;
-    const authEmail = req.user.email.toLowerCase().trim();
-
-    if (!Array.isArray(incoming)) {
-      return res.status(400).json({ error: 'Transactions array required' });
+      const docs = await spec.Model.find(query, { _id: 0, userId: 0, userEmail: 0, __v: 0 }).limit(50000).lean();
+      const items = [];
+      const deleted = [];
+      for (const d of docs) {
+        if (d.deleted) deleted.push(d[spec.idField]);
+        else items.push(spec.toClient(d));
+      }
+      res.json({ [spec.listKey]: items, deleted, serverTime });
+    } catch (err) {
+      console.error(`[Sync] List ${spec.listKey} error:`, err.message);
+      res.status(500).json({ error: `Failed to fetch ${spec.listKey}` });
     }
+  };
+}
 
-    if (incoming.length > 500) {
-      return res.status(400).json({ error: 'Maximum 500 transactions allowed per sync batch' });
-    }
-
-    if (incoming.length === 0) {
-      return res.json({ success: true, count: 0 });
-    }
-
-    // Build sanitized bulk operations strictly bounded to authenticated identity
-    const bulkOps = [];
-    for (const t of incoming) {
-      if (!t || typeof t !== 'object') continue;
-
-      const cleanId = sanitizeString(t.id, 64);
-      const cleanType = t.type === 'income' ? 'income' : 'expense';
-      const cleanAmount = Number(t.amount);
-      const cleanNote = sanitizeString(t.note || '', 120);
-      const cleanCat = sanitizeString(t.category || 'Other', 40);
-      const cleanDate = sanitizeString(t.date || '', 10);
-      const cleanCreated = Number(t.createdAt) || Date.now();
-      const cleanUpdated = Number(t.updatedAt) || Date.now();
-      const cleanTime = Number(t.time) || cleanCreated;
-
-      if (!cleanId || !isFinite(cleanAmount) || cleanAmount <= 0) {
-        continue;
+function syncHandler(spec) {
+  return async (req, res) => {
+    try {
+      const incoming = Array.isArray(req.body[spec.listKey]) ? req.body[spec.listKey] : [];
+      const deletedIds = (Array.isArray(req.body.deletedIds) ? req.body.deletedIds : [])
+        .map(id => cleanStr(id, 64))
+        .filter(Boolean);
+      if (incoming.length > MAX_BATCH || deletedIds.length > MAX_BATCH) {
+        return res.status(413).json({ error: `At most ${MAX_BATCH} items per sync batch` });
       }
 
-      bulkOps.push({
-        updateOne: {
-          filter: {
-            txId: cleanId,
-            $or: [{ userId: authUserId }, { userEmail: authEmail }],
+      const userId = req.user.id;
+      const now = Date.now();
+      const cleaned = incoming.filter(x => x && typeof x === 'object').map(spec.clean).filter(Boolean);
+      const ids = [...new Set([...cleaned.map(c => c[spec.idField]), ...deletedIds])];
+
+      const existing = new Map();
+      if (ids.length) {
+        const docs = await spec.Model.find({ userId, [spec.idField]: { $in: ids } }, { _id: 0, userId: 0, userEmail: 0, __v: 0 }).lean();
+        for (const d of docs) existing.set(d[spec.idField], d);
+      }
+
+      const ops = [];
+      const accepted = [];
+      const deleted = new Set();
+      const newer = [];
+
+      for (const id of deletedIds) {
+        deleted.add(id);
+        if (existing.get(id)?.deleted) continue;
+        ops.push({
+          updateOne: {
+            filter: { userId, [spec.idField]: id },
+            update: { $set: { userId, [spec.idField]: id, deleted: true, updatedAt: now, syncedAt: now } },
+            upsert: true,
           },
-          update: {
-            $set: {
-              userId: authUserId,
-              userEmail: authEmail,
-              txId: cleanId,
-              type: cleanType,
-              amount: Math.round(cleanAmount * 100) / 100,
-              note: cleanNote,
-              category: cleanCat,
-              date: cleanDate,
-              createdAt: cleanCreated,
-              updatedAt: cleanUpdated,
-              time: cleanTime,
-            },
+        });
+      }
+
+      for (const item of cleaned) {
+        const id = item[spec.idField];
+        if (deleted.has(id)) continue;
+        const prev = existing.get(id);
+        if (prev?.deleted) { deleted.add(id); continue; }
+        if (prev && (prev.updatedAt || 0) > item.updatedAt) { newer.push(spec.toClient(prev)); continue; }
+        ops.push({
+          updateOne: {
+            filter: { userId, [spec.idField]: id },
+            update: { $set: { ...item, userId, deleted: false, syncedAt: now } },
+            upsert: true,
           },
-          upsert: true,
-        },
-      });
+        });
+        accepted.push({ id, updatedAt: item.updatedAt });
+      }
+
+      if (ops.length) await spec.Model.bulkWrite(ops, { ordered: false });
+      res.json({ success: true, accepted, deleted: [...deleted], newer, count: accepted.length, serverTime: now });
+    } catch (err) {
+      console.error(`[Sync] Push ${spec.listKey} error:`, err.message);
+      res.status(500).json({ error: `Failed to synchronize ${spec.listKey}` });
     }
+  };
+}
 
-    if (bulkOps.length === 0) {
-      return res.status(400).json({ error: 'No valid transactions found in payload' });
+function deleteHandler(spec, param) {
+  return async (req, res) => {
+    try {
+      const id = cleanStr(req.params[param], 64);
+      if (!id) return res.status(400).json({ error: 'Valid id required' });
+      const now = Date.now();
+      await spec.Model.updateOne(
+        { userId: req.user.id, [spec.idField]: id },
+        { $set: { userId: req.user.id, [spec.idField]: id, deleted: true, updatedAt: now, syncedAt: now } },
+        { upsert: true }
+      );
+      res.json({ success: true });
+    } catch (err) {
+      console.error(`[Sync] Delete ${spec.listKey} error:`, err.message);
+      res.status(500).json({ error: 'Failed to delete' });
     }
+  };
+}
 
-    const result = await ServerTransaction.bulkWrite(bulkOps);
-    console.log(`[API] ✅ Synced ${bulkOps.length} transactions for ${authEmail}`);
-    res.json({ success: true, count: bulkOps.length });
-  } catch (err) {
-    console.error('Sync error:', err.message);
-    res.status(500).json({ error: 'Failed to synchronize transactions' });
-  }
-});
+app.get('/api/transactions', apiLimiter, requireAuth, listHandler(TX_SPEC));
+app.post('/api/sync', apiLimiter, requireAuth, syncHandler(TX_SPEC));
+app.delete('/api/transactions/:txId', apiLimiter, requireAuth, deleteHandler(TX_SPEC, 'txId'));
 
-// ─── Email Statement Export (PDF Generation + Nodemailer Delivery) ───────────
-let cachedTransporter = null;
+app.get('/api/loans', apiLimiter, requireAuth, listHandler(LOAN_SPEC));
+app.post('/api/loans/sync', apiLimiter, requireAuth, syncHandler(LOAN_SPEC));
+app.delete('/api/loans/:loanId', apiLimiter, requireAuth, deleteHandler(LOAN_SPEC, 'loanId'));
 
+// ─── 13. Email statement export (authenticated, rate-limited, escaped) ───────
+let testTransporter = null;
 async function getEmailTransporter() {
   if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
+    const port = Number(process.env.SMTP_PORT) || 587;
     return {
       transporter: nodemailer.createTransport({
         host: process.env.SMTP_HOST,
-        port: Number(process.env.SMTP_PORT) || 587,
-        secure: process.env.SMTP_SECURE === 'true' || Number(process.env.SMTP_PORT) === 465,
-        auth: {
-          user: process.env.SMTP_USER,
-          pass: process.env.SMTP_PASS,
-        },
+        port,
+        secure: process.env.SMTP_SECURE === 'true' || port === 465,
+        auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
       }),
       from: process.env.SMTP_FROM || `FundManager <${process.env.SMTP_USER}>`,
       isTest: false,
     };
   }
-
-  // Fallback to test account if custom SMTP server credentials are not set in environment
-  if (!cachedTransporter) {
-    const testAccount = await nodemailer.createTestAccount();
-    cachedTransporter = {
-      transporter: nodemailer.createTransport({
-        host: 'smtp.ethereal.email',
-        port: 587,
-        secure: false,
-        auth: {
-          user: testAccount.user,
-          pass: testAccount.pass,
-        },
-      }),
-      from: '"FundManager Financial" <no-reply@fundmanager.local>',
+  if (IS_PROD) throw Object.assign(new Error('Email delivery is not configured on the server.'), { expose: true });
+  if (!testTransporter) {
+    const acct = await nodemailer.createTestAccount();
+    testTransporter = {
+      transporter: nodemailer.createTransport({ host: 'smtp.ethereal.email', port: 587, auth: { user: acct.user, pass: acct.pass } }),
+      from: '"FundManager" <no-reply@fundmanager.local>',
       isTest: true,
     };
   }
-  return cachedTransporter;
+  return testTransporter;
 }
 
-app.post('/api/export/email', apiLimiter, async (req, res) => {
+app.post('/api/export/email', apiLimiter, requireAuth, emailLimiter, async (req, res) => {
   try {
-    const { targetEmail, filterSummary, transactions, userName } = req.body;
+    const target = cleanStr(req.body.targetEmail || req.user.email, 120).toLowerCase();
+    if (!isValidEmail(target)) return res.status(400).json({ error: 'A valid email address is required.' });
 
-    let authUser = { name: userName || 'Account User', email: targetEmail };
-    const authHeader = req.headers.authorization || '';
-    if (authHeader.startsWith('Bearer ')) {
-      const token = authHeader.slice(7).trim();
-      if (token && token !== 'local_token' && token !== 'bio_offline_token') {
-        try {
-          const payload = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
-          if (payload?.email) {
-            authUser.email = payload.email;
-            authUser.id = payload.id;
-          }
-        } catch {}
-      }
-    }
+    const list = (Array.isArray(req.body.transactions) ? req.body.transactions : [])
+      .slice(0, 3000)
+      .filter(t => t && typeof t === 'object')
+      .map(t => ({
+        date: isYmd(t.date) ? t.date : '',
+        type: t.type === 'income' ? 'income' : 'expense',
+        category: cleanStr(t.category, 40),
+        note: cleanStr(t.note, 120),
+        amount: Number.isFinite(Number(t.amount)) ? money(t.amount) : 0,
+      }));
+    const f = req.body.filterSummary && typeof req.body.filterSummary === 'object' ? req.body.filterSummary : {};
+    const filter = {
+      type: cleanStr(f.type || 'all', 20),
+      search: cleanStr(f.search || '', 60),
+      range: cleanStr(f.range || 'All Recorded Dates', 60),
+    };
 
-    const emailToSend = (targetEmail || authUser.email || '').toLowerCase().trim();
-    if (!emailToSend || !emailToSend.includes('@')) {
-      return res.status(400).json({ error: 'A valid email address is required for statement export.' });
-    }
-
-    const rawList = Array.isArray(transactions) ? transactions : [];
-    // Safeguard memory: clamp to 3000 transactions per export report
-    const list = rawList.slice(0, 3000);
-    const filterInfo = filterSummary || { type: 'All', search: '', range: 'All Recorded Dates' };
-
-    // Generate clean executive tabular PDF
-    const pdfBuffer = await generateTransactionPDF({
-      user: { name: authUser.name, email: emailToSend },
-      filterSummary: filterInfo,
-      transactions: list,
-    });
-
+    const pdf = await generateTransactionPDF({ user: { name: req.user.name, email: target }, filterSummary: filter, transactions: list });
     const { transporter, from, isTest } = await getEmailTransporter();
-    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const filename = `FundManager_Statement_${dateStr}.pdf`;
+    const n = list.length;
+    const plural = n === 1 ? '' : 's';
+    const filename = `FundManager_Statement_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.pdf`;
+    const e = escapeHtml;
 
     const info = await transporter.sendMail({
       from,
-      to: emailToSend,
-      subject: `FundManager Statement Export (${list.length} transaction${list.length === 1 ? '' : 's'})`,
-      text: `Hello,\n\nPlease find attached your requested FundManager financial transaction statement.\n\nSummary:\n- Transactions Included: ${list.length}\n- Filter Applied: ${filterInfo.type || 'All'} (Search: ${filterInfo.search ? `"${filterInfo.search}"` : 'None'})\n- Generated on: ${new Date().toLocaleString()}\n\nThank you for choosing FundManager for secure, local-first financial tracking.`,
+      to: target,
+      subject: `FundManager Statement (${n} transaction${plural})`,
+      text: `Hello,\n\nYour FundManager statement is attached.\n\n- Transactions: ${n}\n- Type filter: ${filter.type}\n- Search: ${filter.search || 'None'}\n- Date range: ${filter.range}\n\nRequested by ${req.user.email}.`,
       html: `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; background: #ffffff;">
-          <div style="background: #0f172a; padding: 18px 20px; margin: -24px -24px 20px -24px;">
-            <h2 style="color: #ffffff; margin: 0; font-size: 18px; letter-spacing: 0.5px;">FUNDMANAGER</h2>
-            <p style="color: #94a3b8; margin: 4px 0 0 0; font-size: 11px;">FINANCIAL STATEMENT EXPORT</p>
+        <div style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;max-width:600px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;background:#fff">
+          <div style="background:#0f172a;padding:18px 20px;margin:-24px -24px 20px -24px">
+            <h2 style="color:#fff;margin:0;font-size:18px">FUNDMANAGER</h2>
+            <p style="color:#94a3b8;margin:4px 0 0;font-size:11px">FINANCIAL STATEMENT EXPORT</p>
           </div>
-          <p style="color: #334155; font-size: 14px; line-height: 1.5;">Hello,</p>
-          <p style="color: #334155; font-size: 14px; line-height: 1.5;">Your requested transaction statement has been generated and is attached to this email as a PDF document.</p>
-          
-          <div style="background: #f8fafc; border: 1px solid #e2e8f0; padding: 14px; margin: 16px 0;">
-            <p style="margin: 0 0 6px 0; font-size: 11px; color: #64748b; font-weight: bold; text-transform: uppercase;">Export Summary</p>
-            <p style="margin: 3px 0; font-size: 13px; color: #0f172a;"><strong>Records:</strong> ${list.length} transaction${list.length === 1 ? '' : 's'}</p>
-            <p style="margin: 3px 0; font-size: 13px; color: #0f172a;"><strong>Type Filter:</strong> ${(filterInfo.type || 'All').toUpperCase()}</p>
-            <p style="margin: 3px 0; font-size: 13px; color: #0f172a;"><strong>Search Query:</strong> ${filterInfo.search ? `"${filterInfo.search}"` : 'None'}</p>
-            <p style="margin: 3px 0; font-size: 13px; color: #0f172a;"><strong>Date Range:</strong> ${filterInfo.range || 'All Recorded Dates'}</p>
+          <p style="color:#334155;font-size:14px">Your requested transaction statement is attached as a PDF.</p>
+          <div style="background:#f8fafc;border:1px solid #e2e8f0;padding:14px;margin:16px 0;font-size:13px;color:#0f172a">
+            <p style="margin:3px 0"><strong>Records:</strong> ${n} transaction${plural}</p>
+            <p style="margin:3px 0"><strong>Type filter:</strong> ${e(filter.type.toUpperCase())}</p>
+            <p style="margin:3px 0"><strong>Search:</strong> ${filter.search ? `&quot;${e(filter.search)}&quot;` : 'None'}</p>
+            <p style="margin:3px 0"><strong>Date range:</strong> ${e(filter.range)}</p>
           </div>
-
-          <p style="color: #64748b; font-size: 12px; line-height: 1.4; margin-top: 24px;">
-            This email was requested from your FundManager application. Please keep this statement secure for your records.
-          </p>
-        </div>
-      `,
-      attachments: [
-        {
-          filename,
-          content: pdfBuffer,
-          contentType: 'application/pdf',
-        },
-      ],
+          <p style="color:#64748b;font-size:12px">Requested by ${e(req.user.email)} from the FundManager app.</p>
+        </div>`,
+      attachments: [{ filename, content: pdf, contentType: 'application/pdf' }],
     });
 
-    let previewUrl = null;
-    if (isTest && nodemailer.getTestMessageUrl) {
-      previewUrl = nodemailer.getTestMessageUrl(info);
-      console.log(`[API] 📧 Statement email sent to test ethereal mailbox: ${previewUrl}`);
-    } else {
-      console.log(`[API] 📧 Statement email sent successfully to ${emailToSend}`);
-    }
-
-    res.json({
-      success: true,
-      message: `Statement PDF sent successfully to ${emailToSend}!`,
-      previewUrl,
-      recordCount: list.length,
-    });
+    const previewUrl = isTest ? nodemailer.getTestMessageUrl(info) || null : null;
+    res.json({ success: true, message: `Statement PDF sent to ${target}`, previewUrl, recordCount: n });
   } catch (err) {
-    console.error('[API] Email export error:', err);
-    res.status(500).json({ error: err.message || 'Failed to generate or send PDF email' });
+    console.error('[Email] Export error:', err.message);
+    res.status(500).json({ error: err.expose ? err.message : 'Failed to generate or send the statement' });
   }
 });
 
-// ─── 12. Loan & Debt Routes (JWT Protected & IDOR Defended) ─────────────────
+// ─── 14. Self-hosted OTA updates ─────────────────────────────────────────────
+ota.loadReleases();
+app.get('/api/manifest', otaLimiter, ota.manifestHandler);
+app.get('/api/assets', ota.assetHandler);
 
-// Fetch user loans (Strictly scoped to authenticated user)
-app.get('/api/loans', apiLimiter, requireAuth, async (req, res) => {
-  try {
-    const authUserId = req.user.id;
-    const authEmail = req.user.email.toLowerCase().trim();
+// ─── 15. 404 & error handling ────────────────────────────────────────────────
+app.use((req, res) => res.status(404).json({ error: 'Endpoint not found' }));
 
-    const query = {
-      $or: [{ userId: authUserId }, { userEmail: authEmail }],
-    };
-
-    const docs = await ServerLoan.find(query).sort({ createdAt: -1 }).limit(1000).lean();
-    const loans = docs.map(d => ({
-      id: d.loanId,
-      type: d.type,
-      person: d.person,
-      phone: d.phone || '',
-      principal: d.principal,
-      startDate: d.startDate,
-      dueDate: d.dueDate || '',
-      interestRate: d.interestRate || 0,
-      interestType: d.interestType || 'none',
-      note: d.note || '',
-      payments: (d.payments || []).map(p => ({
-        id: p.id,
-        loanId: d.loanId,
-        date: p.date,
-        amount: p.amount,
-        type: p.type,
-        principalPaid: p.principalPaid || 0,
-        interestPaid: p.interestPaid || 0,
-        note: p.note || '',
-        createdAt: p.createdAt,
-      })),
-      status: d.status || 'active',
-      createdAt: d.createdAt,
-      updatedAt: d.updatedAt,
-      synced: true,
-    }));
-
-    res.json({ loans });
-  } catch (err) {
-    console.error('Get loans error:', err.message);
-    res.status(500).json({ error: 'Failed to fetch loans' });
-  }
-});
-
-// Delete loan (Strictly scoped to authenticated user)
-app.delete('/api/loans/:loanId', apiLimiter, requireAuth, async (req, res) => {
-  try {
-    const cleanLoanId = sanitizeString(req.params.loanId, 64);
-    if (!cleanLoanId) return res.status(400).json({ error: 'Valid loanId required' });
-
-    const authUserId = req.user.id;
-    const authEmail = req.user.email.toLowerCase().trim();
-
-    const query = {
-      loanId: cleanLoanId,
-      $or: [{ userId: authUserId }, { userEmail: authEmail }],
-    };
-
-    const result = await ServerLoan.deleteMany(query);
-    console.log(`[API] Deleted loan ${cleanLoanId} for user ${authEmail}: count=${result.deletedCount}`);
-    res.json({ success: true, deletedCount: result.deletedCount });
-  } catch (err) {
-    console.error('Delete loan error:', err.message);
-    res.status(500).json({ error: 'Failed to delete loan' });
-  }
-});
-
-// Sync loans & repayments (Strictly scoped & validated)
-app.post('/api/loans/sync', apiLimiter, requireAuth, async (req, res) => {
-  try {
-    const { loans: incoming } = req.body;
-    const authUserId = req.user.id;
-    const authEmail = req.user.email.toLowerCase().trim();
-
-    if (!Array.isArray(incoming)) {
-      return res.status(400).json({ error: 'Loans array required' });
-    }
-
-    if (incoming.length > 200) {
-      return res.status(400).json({ error: 'Maximum 200 loans allowed per sync batch' });
-    }
-
-    if (incoming.length === 0) {
-      return res.json({ success: true, count: 0 });
-    }
-
-    const bulkOps = [];
-    for (const l of incoming) {
-      if (!l || typeof l !== 'object') continue;
-
-      const cleanId = sanitizeString(l.id, 64);
-      const cleanType = l.type === 'to_receive' ? 'to_receive' : 'to_pay';
-      const cleanPerson = sanitizeString(l.person, 60);
-      const cleanPhone = sanitizeString(l.phone || '', 30);
-      const cleanPrincipal = Number(l.principal);
-      const cleanStartDate = sanitizeString(l.startDate || '', 10);
-      const cleanDueDate = sanitizeString(l.dueDate || '', 10);
-      const cleanRate = Number(l.interestRate) || 0;
-      const cleanInterestType = l.interestType === 'monthly' || l.interestType === 'yearly' ? l.interestType : 'none';
-      const cleanNote = sanitizeString(l.note || '', 200);
-      const cleanStatus = l.status === 'settled' ? 'settled' : 'active';
-      const cleanCreated = Number(l.createdAt) || Date.now();
-      const cleanUpdated = Number(l.updatedAt) || Date.now();
-
-      if (!cleanId || !cleanPerson || !isFinite(cleanPrincipal) || cleanPrincipal <= 0) {
-        continue;
-      }
-
-      const sanitizedPayments = Array.isArray(l.payments)
-        ? l.payments.map(p => ({
-            id: sanitizeString(p.id, 64) || crypto.randomUUID(),
-            loanId: cleanId,
-            date: sanitizeString(p.date || '', 10),
-            amount: Math.round(Number(p.amount || 0) * 100) / 100,
-            type: p.type === 'interest' || p.type === 'principal' || p.type === 'both' ? p.type : 'principal',
-            principalPaid: Math.round(Number(p.principalPaid || 0) * 100) / 100,
-            interestPaid: Math.round(Number(p.interestPaid || 0) * 100) / 100,
-            note: sanitizeString(p.note || '', 120),
-            createdAt: Number(p.createdAt) || Date.now(),
-          }))
-        : [];
-
-      bulkOps.push({
-        updateOne: {
-          filter: {
-            loanId: cleanId,
-            $or: [{ userId: authUserId }, { userEmail: authEmail }],
-          },
-          update: {
-            $set: {
-              userId: authUserId,
-              userEmail: authEmail,
-              loanId: cleanId,
-              type: cleanType,
-              person: cleanPerson,
-              phone: cleanPhone,
-              principal: Math.round(cleanPrincipal * 100) / 100,
-              startDate: cleanStartDate,
-              dueDate: cleanDueDate,
-              interestRate: cleanRate,
-              interestType: cleanInterestType,
-              note: cleanNote,
-              payments: sanitizedPayments,
-              status: cleanStatus,
-              createdAt: cleanCreated,
-              updatedAt: cleanUpdated,
-            },
-          },
-          upsert: true,
-        },
-      });
-    }
-
-    if (bulkOps.length === 0) {
-      return res.status(400).json({ error: 'No valid loans found in payload' });
-    }
-
-    const result = await ServerLoan.bulkWrite(bulkOps);
-    console.log(`[API] ✅ Synced ${bulkOps.length} loans for ${authEmail}`);
-    res.json({ success: true, count: bulkOps.length });
-  } catch (err) {
-    console.error('Sync loans error:', err.message);
-    res.status(500).json({ error: 'Failed to synchronize loans' });
-  }
-});
-
-// ─── 13. Self-Hosted Over-The-Air (OTA) Protocol v1 Server ───────────────────
-function getBase64URLEncoding(base64EncodedString) {
-  return base64EncodedString.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function convertSHA256HashToUUID(value) {
-  return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20, 32)}`;
-}
-
-function getMimeType(ext) {
-  if (!ext) return 'application/octet-stream';
-  const clean = ext.toLowerCase().replace(/^\./, '');
-  const types = {
-    hbc: 'application/javascript',
-    js: 'application/javascript',
-    bundle: 'application/javascript',
-    json: 'application/json',
-    png: 'image/png',
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    webp: 'image/webp',
-    svg: 'image/svg+xml',
-    ttf: 'font/ttf',
-    otf: 'font/otf',
-  };
-  return types[clean] || 'application/octet-stream';
-}
-
-app.get('/api/manifest', (req, res) => {
-  try {
-    const platform = sanitizeString(req.headers['expo-platform'] || req.query.platform || 'android', 20);
-    const runtimeVersion = sanitizeString(req.headers['expo-runtime-version'] || req.query['runtime-version'] || '1.0.0', 20);
-    const currentUpdateId = req.headers['expo-current-update-id'];
-    const protocolVersion = parseInt(req.headers['expo-protocol-version'] || '1', 10);
-
-    const safeRuntime = runtimeVersion.replace(/[^a-zA-Z0-9._-]/g, '') || '1.0.0';
-    const updateDir = path.join(__dirname, 'updates', safeRuntime);
-    const metadataPath = path.join(updateDir, 'metadata.json');
-
-    if (!fs.existsSync(metadataPath)) {
-      if (protocolVersion === 1) {
-        const form = new FormData();
-        form.append('directive', JSON.stringify({ type: 'noUpdateAvailable' }), {
-          contentType: 'application/json',
-        });
-        res.setHeader('expo-protocol-version', 1);
-        res.setHeader('expo-sfv-version', 0);
-        res.setHeader('cache-control', 'private, max-age=0');
-        res.setHeader('content-type', `multipart/mixed; boundary=${form.getBoundary()}`);
-        return res.status(200).send(form.getBuffer());
-      }
-      return res.status(204).end();
-    }
-
-    const metadataRaw = fs.readFileSync(metadataPath, 'utf8');
-    const metadata = JSON.parse(metadataRaw);
-    const fileStat = fs.statSync(metadataPath);
-
-    const hashId = crypto.createHash('sha256').update(metadataRaw).digest('hex');
-    const updateId = convertSHA256HashToUUID(hashId);
-
-    // If client is already running this exact update ID:
-    if (currentUpdateId === updateId) {
-      if (protocolVersion === 1) {
-        const form = new FormData();
-        form.append('directive', JSON.stringify({ type: 'noUpdateAvailable' }), {
-          contentType: 'application/json',
-        });
-        res.setHeader('expo-protocol-version', 1);
-        res.setHeader('expo-sfv-version', 0);
-        res.setHeader('cache-control', 'private, max-age=0');
-        res.setHeader('content-type', `multipart/mixed; boundary=${form.getBoundary()}`);
-        return res.status(200).send(form.getBuffer());
-      }
-      return res.status(204).end();
-    }
-
-    const platformMetadata = metadata.fileMetadata && metadata.fileMetadata[platform];
-    if (!platformMetadata) {
-      return res.status(404).json({ error: `Platform ${platform} not available` });
-    }
-
-    const bundleRelPath = platformMetadata.bundle;
-    const bundleFullPath = path.join(updateDir, bundleRelPath);
-
-    let bundleHash = '';
-    let bundleKey = 'bundle';
-    if (fs.existsSync(bundleFullPath)) {
-      const bundleBuf = fs.readFileSync(bundleFullPath);
-      bundleHash = getBase64URLEncoding(crypto.createHash('sha256').update(bundleBuf).digest('base64'));
-      bundleKey = crypto.createHash('md5').update(bundleBuf).digest('hex');
-    }
-
-    const baseUrl = process.env.PUBLIC_URL || (req.get('host') ? `https://${req.get('host')}` : '');
-
-    // Map assets if present
-    const assets = (platformMetadata.assets || []).map((asset) => {
-      const assetRelPath = asset.path;
-      const assetFullPath = path.join(updateDir, assetRelPath);
-      let assetHash = '';
-      let assetKey = asset.ext || 'asset';
-      if (fs.existsSync(assetFullPath)) {
-        const buf = fs.readFileSync(assetFullPath);
-        assetHash = getBase64URLEncoding(crypto.createHash('sha256').update(buf).digest('base64'));
-        assetKey = crypto.createHash('md5').update(buf).digest('hex');
-      }
-      return {
-        key: assetKey,
-        hash: assetHash,
-        fileExtension: asset.ext ? `.${asset.ext.replace(/^\./, '')}` : '',
-        contentType: getMimeType(asset.ext),
-        url: `${baseUrl}/api/assets?asset=${encodeURIComponent(assetRelPath)}&runtimeVersion=${encodeURIComponent(safeRuntime)}&platform=${encodeURIComponent(platform)}`,
-      };
-    });
-
-    const manifest = {
-      id: updateId,
-      createdAt: metadata.createdAt || fileStat.mtime.toISOString(),
-      runtimeVersion: safeRuntime,
-      launchAsset: {
-        key: bundleKey,
-        hash: bundleHash,
-        fileExtension: '.bundle',
-        contentType: 'application/javascript',
-        url: `${baseUrl}/api/assets?asset=${encodeURIComponent(bundleRelPath)}&runtimeVersion=${encodeURIComponent(safeRuntime)}&platform=${encodeURIComponent(platform)}`,
-      },
-      assets: assets,
-      metadata: {},
-      extra: {
-        expoClient: {
-          name: "Suwan's FundManager",
-          slug: "fundmanager-app",
-        },
-      },
-    };
-
-    // Protocol v1 requires multipart/mixed response with manifest and extensions
-    if (protocolVersion === 1) {
-      const assetRequestHeaders = {};
-      [...manifest.assets, manifest.launchAsset].forEach((asset) => {
-        assetRequestHeaders[asset.key] = {};
-      });
-
-      const form = new FormData();
-      form.append('manifest', JSON.stringify(manifest), {
-        contentType: 'application/json',
-      });
-      form.append('extensions', JSON.stringify({ assetRequestHeaders }), {
-        contentType: 'application/json',
-      });
-
-      res.setHeader('expo-protocol-version', 1);
-      res.setHeader('expo-sfv-version', 0);
-      res.setHeader('cache-control', 'private, max-age=0');
-      res.setHeader('content-type', `multipart/mixed; boundary=${form.getBoundary()}`);
-      return res.status(200).send(form.getBuffer());
-    }
-
-    // Fallback for Protocol v0
-    res.setHeader('expo-protocol-version', 0);
-    res.setHeader('cache-control', 'private, max-age=0');
-    res.setHeader('content-type', 'application/expo+json; charset=utf-8');
-    res.json(manifest);
-  } catch (err) {
-    console.error('[OTA] Error serving manifest:', err.message);
-    res.status(500).json({ error: 'Internal update error' });
-  }
-});
-
-// Distribute OTA bundle & assets with Path Traversal Protection
-app.get('/api/assets', (req, res) => {
-  try {
-    const { asset, runtimeVersion } = req.query;
-    if (!asset || typeof asset !== 'string') {
-      return res.status(400).json({ error: 'asset query param required' });
-    }
-
-    const safeRuntime = (typeof runtimeVersion === 'string' && runtimeVersion.replace(/[^a-zA-Z0-9._-]/g, '')) || '1.0.0';
-    const baseDir = path.resolve(__dirname, 'updates', safeRuntime);
-    const resolvedPath = path.resolve(baseDir, path.normalize(asset));
-
-    // Path traversal defense: ensure resolved path stays strictly within baseDir
-    if (!resolvedPath.startsWith(baseDir)) {
-      console.warn(`[Security] Blocked path traversal attempt: ${asset}`);
-      return res.status(403).json({ error: 'Access denied' });
-    }
-
-    if (!fs.existsSync(resolvedPath)) {
-      console.warn(`[OTA] Asset not found: ${resolvedPath}`);
-      return res.status(404).json({ error: 'Asset not found' });
-    }
-
-    const ext = path.extname(resolvedPath).toLowerCase();
-    res.setHeader('content-type', getMimeType(ext));
-    res.setHeader('access-control-allow-origin', '*');
-    res.setHeader('cache-control', 'public, max-age=31536000, immutable');
-    res.sendFile(resolvedPath);
-  } catch (err) {
-    console.error('[OTA] Error serving asset:', err.message);
-    res.status(500).json({ error: 'Failed to serve asset' });
-  }
-});
-
-// ─── 13. Global 404 & Error Handler ──────────────────────────────────────────
-app.use((_, res) => {
-  res.status(404).json({ error: 'Endpoint not found' });
-});
-
+// eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Malformed JSON body' });
+  if (err.type === 'entity.too.large') return res.status(413).json({ error: 'Request body too large' });
   console.error('[Server Error]', err.stack || err.message);
   res.status(500).json({ error: 'An unexpected internal error occurred' });
 });
 
-// ─── 14. Start ───────────────────────────────────────────────────────────────
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 FundManager API running securely at http://0.0.0.0:${PORT}`);
-});
+// ─── 16. Start ───────────────────────────────────────────────────────────────
+mongoose
+  .connect(MONGO_URI, { maxPoolSize: 20, serverSelectionTimeoutMS: 15000 })
+  .then(async () => {
+    console.log('[DB] Connected to MongoDB');
+    try {
+      await migrate();
+    } catch (err) {
+      console.error('[Migrate] Failed (server continues):', err.message);
+    }
+  })
+  .catch(err => {
+    console.error('[DB] Connection error:', (err.message || '').replace(/\/\/[^@]*@/, '//***@'));
+    process.exit(1);
+  });
 
-// Final release
+// Listen immediately so Azure's warm-up probe succeeds; DB-backed routes queue until connected.
+const server = app.listen(PORT, '0.0.0.0', () => console.log(`FundManager API listening on :${PORT}`));
+
+function shutdown(signal) {
+  console.log(`${signal} received, shutting down`);
+  server.close(() => mongoose.connection.close(false).finally(() => process.exit(0)));
+  setTimeout(() => process.exit(0), 10000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

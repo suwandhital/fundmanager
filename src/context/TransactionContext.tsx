@@ -1,12 +1,12 @@
-import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useMemo, useCallback, ReactNode } from 'react';
 import { Transaction, Period, TypeFilter, PeriodData, PeriodBucket, BackupData } from '../types';
-import { useAuth, apiFetchWithTimeout } from './AuthContext';
+import { useAuth } from './AuthContext';
+import { apiFetchWithTimeout } from '../utils/api';
 import { useToast } from './ToastContext';
 import { uid, sanitizeAmount, sanitizeString } from '../utils/crypto';
 import { ymd, txDatetime, fmtDate, fmtTime } from '../utils/formatters';
 import { seedDemoTransactions, migrateTx } from '../utils/sampleData';
-import { loadCollection, saveCollection } from '../utils/storage';
-import { mergeRemoteAndLocal, sortByTime } from '../utils/syncMerge';
+import { useSyncedCollection, SyncOutcome } from '../hooks/useSyncedCollection';
 
 interface TransactionContextType {
   transactions: Transaction[];
@@ -29,7 +29,7 @@ interface TransactionContextType {
   clearDates: () => void;
   saveTransaction: (input: { id?: string | null; type: 'income' | 'expense'; amount: number | string; note: string; category: string; date: string }) => Promise<{ success: boolean; error?: string }>;
   deleteTransaction: (id: string) => Promise<boolean>;
-  syncNow: (silent?: boolean) => Promise<void>;
+  syncNow: (silent?: boolean) => Promise<SyncOutcome>;
   reloadSampleData: () => Promise<void>;
   clearAllData: () => Promise<void>;
   exportBackup: () => BackupData | null;
@@ -44,64 +44,15 @@ export const TransactionProvider: React.FC<{ children: ReactNode }> = ({ childre
   const { user } = useAuth();
   const { toast } = useToast();
 
-  const [transactions, setTransactions] = useState<Transaction[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isSyncing, setIsSyncing] = useState(false);
+  const {
+    items: transactions, isLoading, isSyncing, commit, removeItems, syncNow: runSync, getList,
+  } = useSyncedCollection<Transaction>({ kind: 'tx', user, sortKey: 'time', migrate: migrateTx, seedDemo: seedDemoTransactions });
+
   const [period, setPeriod] = useState<Period>('day');
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
-
-  // ── Load ────────────────────────────────────────────────────────────────────
-  useEffect(() => {
-    let isMounted = true;
-
-    const loadData = async () => {
-      if (!user) { if (isMounted) { setTransactions([]); setIsLoading(false); } return; }
-
-      const isDemo = user.email === 'demo@fund.local';
-      try {
-        const list = await loadCollection('tx', user.id, user.email, undefined, isDemo, seedDemoTransactions);
-        if (!isMounted) return;
-        setTransactions(sortByTime(list, 'time'));
-        setIsLoading(false);
-
-        if (isDemo) return;
-
-        // Background merge with MongoDB Atlas
-        const queryUrl = `/api/transactions?userId=${encodeURIComponent(user.id)}&email=${encodeURIComponent(user.email)}`;
-        const { data } = await apiFetchWithTimeout<{ transactions: Transaction[] }>(queryUrl, undefined, 8000);
-        if (!isMounted || !data?.transactions) return;
-
-        const remoteList = data.transactions.map(migrateTx);
-        let merged = transactions;
-        if (remoteList.length > 0) {
-          merged = mergeRemoteAndLocal(transactions, remoteList, 'time');
-        } else if (transactions.length > 0) {
-          await apiFetchWithTimeout('/api/sync', { userId: user.id, email: user.email, transactions }, 8000).catch(() => {});
-        }
-        if (isMounted) {
-          merged = sortByTime(merged, 'time');
-          setTransactions(merged);
-          await saveCollection('tx', user.id, user.email, merged).catch(() => {});
-        }
-      } catch (err) {
-        console.error('Failed to load transactions:', err);
-      } finally {
-        if (isMounted) setIsLoading(false);
-      }
-    };
-
-    loadData();
-    return () => { isMounted = false; };
-  }, [user]);
-
-  // ── Persist ─────────────────────────────────────────────────────────────────
-  const persist = useCallback(async (list: Transaction[]) => {
-    if (!user) return;
-    try { await saveCollection('tx', user.id, user.email, list); } catch (err) { console.error('Failed to persist transactions:', err); }
-  }, [user]);
 
   // ── Computed ────────────────────────────────────────────────────────────────
   const balance = useMemo(() => {
@@ -165,102 +116,58 @@ export const TransactionProvider: React.FC<{ children: ReactNode }> = ({ childre
     const cleanDate = input.date || ymd(new Date());
     const cleanNote = sanitizeString(input.note, 60);
     const cleanCat = sanitizeString(input.category || (input.type === 'income' ? 'Salary' : 'Other'), 40);
-    const isEditing = !!input.id;
+    const now = Date.now();
 
-    let updatedList: Transaction[];
-    if (isEditing) {
-      const existing = transactions.find(t => t.id === input.id);
+    if (input.id) {
+      const existing = getList().find(t => t.id === input.id);
       if (!existing) return { success: false, error: 'Transaction not found' };
-      const updatedItem: Transaction = { ...existing, type: input.type, amount: cleanAmount, note: cleanNote, category: cleanCat, date: cleanDate, updatedAt: Date.now(), synced: false };
-      updatedItem.time = txDatetime(updatedItem);
-      updatedList = transactions.map(t => (t.id === input.id ? updatedItem : t));
+      const updated: Transaction = { ...existing, type: input.type, amount: cleanAmount, note: cleanNote, category: cleanCat, date: cleanDate, updatedAt: now, synced: false };
+      updated.time = txDatetime(updated);
+      commit(prev => prev.map(t => (t.id === updated.id ? updated : t)));
     } else {
-      const now = Date.now();
-      const newItem: Transaction = { id: uid(), type: input.type, amount: cleanAmount, note: cleanNote, category: cleanCat, date: cleanDate, createdAt: now, updatedAt: now, time: txDatetime({ date: cleanDate, createdAt: now }), synced: false };
-      updatedList = [newItem, ...transactions];
+      const created: Transaction = { id: uid(), type: input.type, amount: cleanAmount, note: cleanNote, category: cleanCat, date: cleanDate, createdAt: now, updatedAt: now, time: txDatetime({ date: cleanDate, createdAt: now }), synced: false };
+      commit(prev => [created, ...prev]);
     }
 
-    updatedList.sort((a, b) => b.time - a.time);
-    setTransactions(updatedList);
-    await persist(updatedList);
-
-    if (user && user.email !== 'demo@fund.local') {
-      const itemToSync = updatedList.find(t => t.id === (isEditing ? input.id : updatedList[0].id));
-      if (itemToSync) {
-        apiFetchWithTimeout<{ success: boolean }>('/api/sync', { userId: user.id, email: user.email, transactions: [itemToSync] }, 8000)
-          .then(({ data }) => {
-            if (data?.success) {
-              const marked = updatedList.map(t => (t.id === itemToSync.id ? { ...t, synced: true } : t));
-              setTransactions(marked);
-              persist(marked).catch(() => {});
-            }
-          }).catch(() => {});
-      }
-    }
-
-    toast(isEditing ? 'Transaction updated' : 'Transaction added');
+    toast(input.id ? 'Transaction updated' : 'Transaction added');
     return { success: true };
-  }, [transactions, persist, toast, user]);
+  }, [commit, getList, toast]);
 
   const deleteTransaction = useCallback(async (id: string) => {
-    const updatedList = transactions.filter(t => t.id !== id);
-    setTransactions(updatedList);
-    await persist(updatedList);
-    if (user && user.email !== 'demo@fund.local') {
-      apiFetchWithTimeout(`/api/transactions/${encodeURIComponent(id)}?userId=${encodeURIComponent(user.id)}&email=${encodeURIComponent(user.email)}`, undefined, 8000, 'DELETE').catch(() => {});
-    }
+    removeItems([id]);
     toast('Transaction deleted');
     return true;
-  }, [transactions, persist, toast, user]);
+  }, [removeItems, toast]);
 
   const clearDates = useCallback(() => { setFromDate(''); setToDate(''); }, []);
 
   // ── Sync ────────────────────────────────────────────────────────────────────
-  const syncNow = useCallback(async (silent = false) => {
-    if (!user) { if (!silent) toast('Please login to sync'); return; }
-    if (user.email === 'demo@fund.local') { if (!silent) toast('Demo account runs locally. Register or login to sync with cloud.'); return; }
-
-    setIsSyncing(true);
-    try {
-      const queryUrl = `/api/transactions?userId=${encodeURIComponent(user.id)}&email=${encodeURIComponent(user.email)}`;
-      const { data: remoteData } = await apiFetchWithTimeout<{ transactions: Transaction[] }>(queryUrl, undefined, 8000);
-
-      let workingList = [...transactions];
-      if (remoteData?.transactions) {
-        const remoteList = remoteData.transactions.map(migrateTx);
-        workingList = remoteList.length > 0 ? mergeRemoteAndLocal(transactions, remoteList, 'time') : transactions;
-        if (workingList.length > 0) {
-          const { data } = await apiFetchWithTimeout<{ success: boolean }>('/api/sync', { userId: user.id, email: user.email, transactions: workingList }, 10000);
-          if (data?.success) {
-            const synced = workingList.map(t => ({ ...t, synced: true }));
-            setTransactions(synced);
-            await persist(synced);
-            if (!silent) toast(`Synced ${workingList.length} transaction${workingList.length > 1 ? 's' : ''} to MongoDB Atlas ✓`);
-            return;
-          }
-          if (!silent) toast('Sync failed — check connection');
-          return;
-        }
-      }
-      if (!silent) toast('No transactions to sync');
-    } catch (err: any) { if (!silent) toast(err?.message || 'Sync failed — check connection'); }
-    finally { setTimeout(() => setIsSyncing(false), 300); }
-  }, [transactions, user, persist, toast]);
+  const syncNow = useCallback(async (silent = false): Promise<SyncOutcome> => {
+    const result = await runSync();
+    if (!silent) {
+      if (result.status === 'ok') toast(result.pushed || result.pulled ? 'Transactions synchronized with cloud ✓' : 'Everything is up to date ✓');
+      else if (result.status === 'error') toast(`Sync failed: ${result.error}`);
+      else if (result.reason === 'demo') toast('Demo account runs locally. Register or login to sync with cloud.');
+      else if (result.reason === 'local') toast('Sign in while online to enable cloud sync');
+      else if (result.reason === 'signed-out') toast('Please login to sync');
+    }
+    return result;
+  }, [runSync, toast]);
 
   // ── Maintenance ─────────────────────────────────────────────────────────────
   const reloadSampleData = useCallback(async () => {
-    const sample = seedDemoTransactions().map(migrateTx);
-    setTransactions(sample);
-    await persist(sample);
+    const now = Date.now();
+    const sample = seedDemoTransactions().map(migrateTx).map(t => ({ ...t, updatedAt: now, synced: false }));
+    commit(() => sample);
     toast(`Sample data reloaded · ${sample.length} transactions`);
-  }, [persist, toast]);
+  }, [commit, toast]);
 
   const clearAllData = useCallback(async () => {
-    if (!transactions.length) { toast('Nothing to clear'); return; }
-    setTransactions([]);
-    await persist([]);
+    const ids = getList().map(t => t.id);
+    if (!ids.length) { toast('Nothing to clear'); return; }
+    removeItems(ids);
     toast('All transactions cleared');
-  }, [transactions.length, persist, toast]);
+  }, [getList, removeItems, toast]);
 
   // ── Backup ──────────────────────────────────────────────────────────────────
   const exportBackup = useCallback((): BackupData | null => {
@@ -270,12 +177,13 @@ export const TransactionProvider: React.FC<{ children: ReactNode }> = ({ childre
 
   const importBackup = useCallback(async (backup: BackupData) => {
     if (!backup || !Array.isArray(backup.transactions)) return { success: false, error: 'Invalid backup file format' };
-    const imported = backup.transactions.map(migrateTx).sort((a, b) => b.time - a.time);
-    setTransactions(imported);
-    await persist(imported);
+    const now = Date.now();
+    const imported = backup.transactions.map(migrateTx).map(t => ({ ...t, updatedAt: now, synced: false }));
+    const ids = new Set(imported.map(t => t.id));
+    commit(prev => [...imported, ...prev.filter(t => !ids.has(t.id))]);
     toast(`Imported ${imported.length} transactions`);
     return { success: true, count: imported.length };
-  }, [persist, toast]);
+  }, [commit, toast]);
 
   // ── Email export ────────────────────────────────────────────────────────────
   const [isExporting, setIsExporting] = useState(false);
@@ -288,7 +196,7 @@ export const TransactionProvider: React.FC<{ children: ReactNode }> = ({ childre
     try {
       const range = fromDate && toDate ? `${fromDate} to ${toDate}` : fromDate ? `From ${fromDate}` : toDate ? `Up to ${toDate}` : 'All Recorded Dates';
       const res = await apiFetchWithTimeout<{ success: boolean; message?: string; previewUrl?: string }>(
-        '/api/export/email', { targetEmail, userName: user?.name, filterSummary: { type: typeFilter, search: search.trim(), range }, transactions: filteredTransactions }, 20000);
+        '/api/export/email', { targetEmail, userName: user?.name, filterSummary: { type: typeFilter, search: search.trim(), range }, transactions: filteredTransactions.slice(0, 3000).map(t => ({ date: t.date, type: t.type, category: t.category, note: t.note, amount: t.amount })) }, 30000);
       if (res.data?.success) { toast(res.data.message || `Statement PDF sent to ${targetEmail} ✓`); return { success: true, previewUrl: res.data.previewUrl, message: res.data.message }; }
       const errMsg = res.error || 'Failed to email statement';
       toast(errMsg);
@@ -315,4 +223,3 @@ export const useTransactions = (): TransactionContextType => {
   return context;
 };
 
-// Final release

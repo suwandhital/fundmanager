@@ -127,4 +127,3 @@ export function calculateLoanDetails(loan: Loan, asOfDate: Date = new Date()): L
   };
 }
 
-// Final release

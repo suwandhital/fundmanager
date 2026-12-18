@@ -12,7 +12,7 @@ import {
   ScrollView,
   KeyboardAvoidingView,
 } from 'react-native';
-import { useAuth } from '../context/AuthContext';
+import { useAuth, MIN_PASSWORD_LENGTH } from '../context/AuthContext';
 import { useTheme } from '../theme/ThemeContext';
 import { useToast } from '../context/ToastContext';
 import { X, Fingerprint, ShieldCheck, RefreshCw } from 'lucide-react-native';
@@ -44,6 +44,7 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
   const [name, setName] = useState(user?.name || '');
   const [email, setEmail] = useState(user?.email || '');
   const [password, setPassword] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
@@ -121,8 +122,13 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
       toast('Please enter a valid email address');
       return;
     }
-    if (password && password.length < 4) {
-      toast('Password needs at least 4 characters');
+    if (password && password.length < MIN_PASSWORD_LENGTH) {
+      toast(`Password needs at least ${MIN_PASSWORD_LENGTH} characters`);
+      return;
+    }
+    const sensitive = !!password || cleanEmail !== user?.email;
+    if (sensitive && !currentPassword) {
+      toast('Enter your current password to change email or password');
       return;
     }
 
@@ -131,9 +137,12 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
       const res = await updateProfile(
         cleanName,
         password || undefined,
-        cleanEmail !== user?.email ? cleanEmail : undefined
+        cleanEmail !== user?.email ? cleanEmail : undefined,
+        currentPassword || undefined
       );
       if (res.success) {
+        setPassword('');
+        setCurrentPassword('');
         toast('Profile updated ✓');
         onClose();
       } else {
@@ -244,7 +253,7 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
                   <TextInput
                     value={password}
                     onChangeText={setPassword}
-                    placeholder="Enter new password"
+                    placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
                     placeholderTextColor={theme.muted}
                     secureTextEntry
                     style={[
@@ -257,6 +266,30 @@ const ProfileSheetForm: React.FC<ProfileSheetProps> = ({ visible, onClose }) => 
                     ]}
                   />
                 </View>
+
+                {/* Current Password (required for sensitive changes) */}
+                {(!!password || email.trim().toLowerCase() !== user?.email) && (
+                  <View style={styles.fieldGroup}>
+                    <Text style={[styles.fieldLabel, { color: theme.muted }]}>Current Password</Text>
+                    <TextInput
+                      value={currentPassword}
+                      onChangeText={setCurrentPassword}
+                      placeholder="Required to change email or password"
+                      placeholderTextColor={theme.muted}
+                      secureTextEntry
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      style={[
+                        styles.field,
+                        {
+                          backgroundColor: theme.fieldBg,
+                          borderColor: theme.line,
+                          color: theme.text,
+                        },
+                      ]}
+                    />
+                  </View>
+                )}
 
                 {/* Biometrics Toggle Section */}
                 <View style={styles.fieldGroup}>
@@ -545,4 +578,3 @@ const styles = StyleSheet.create({
   },
 });
 
-// Final release

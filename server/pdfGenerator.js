@@ -14,20 +14,7 @@ function generateTransactionPDF({ user = {}, filterSummary = {}, transactions = 
     const chunks = [];
 
     doc.on('data', chunk => chunks.push(chunk));
-    doc.on('end', () => {
-      // Add page numbering across all pages
-      const range = doc.bufferedPageRange();
-      for (let i = range.start; i < range.start + range.count; i++) {
-        doc.switchToPage(i);
-        doc.fillColor('#94a3b8').fontSize(8).font('Helvetica').text(
-          `Page ${i + 1} of ${range.count}  •  Confidential  •  FundManager Financial Engine`,
-          40,
-          doc.page.height - 28,
-          { width: doc.page.width - 80, align: 'center' }
-        );
-      }
-      resolve(Buffer.concat(chunks));
-    });
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
 
     const pageWidth = doc.page.width;
@@ -163,11 +150,25 @@ function generateTransactionPDF({ user = {}, filterSummary = {}, transactions = 
 
     doc.rect(40, y, contentWidth, 1).fill('#cbd5e1');
 
+    // Page numbers must be drawn before doc.end(); drop the bottom margin so the
+    // footer doesn't trigger an automatic page break.
+    const range = doc.bufferedPageRange();
+    for (let i = range.start; i < range.start + range.count; i++) {
+      doc.switchToPage(i);
+      const bottom = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
+      doc.fillColor('#94a3b8').fontSize(8).font('Helvetica').text(
+        `Page ${i + 1} of ${range.count}  •  Confidential  •  FundManager`,
+        40,
+        doc.page.height - 28,
+        { width: doc.page.width - 80, align: 'center', lineBreak: false }
+      );
+      doc.page.margins.bottom = bottom;
+    }
+
     doc.end();
   });
 }
 
 module.exports = { generateTransactionPDF };
 
-
-// Final release

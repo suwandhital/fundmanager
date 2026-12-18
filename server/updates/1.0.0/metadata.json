@@ -1,12 +1,1 @@
-{
-  "version": 0,
-  "bundler": "metro",
-  "fileMetadata": {
-    "android": {
-      "bundle": "_expo/static/js/android/index-7bf0b8e392755f3361a41cdbd03a3746.hbc",
-      "assets": []
-    }
-  },
-  "createdAt": "2026-11-13T12:12:51.656Z",
-  "_finalRelease": true
-}
+{"version":0,"bundler":"metro","fileMetadata":{"android":{"bundle":"_expo/static/js/android/index-3c5321869a4857271cf372e763b00a61.hbc","assets":[]}}}

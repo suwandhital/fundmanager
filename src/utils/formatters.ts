@@ -94,4 +94,3 @@ export const hexToRgba = (hex: string, a: number): string => {
   return `rgba(${r}, ${g}, ${b}, ${a})`;
 };
 
-// Final release

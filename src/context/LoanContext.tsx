@@ -1,13 +1,12 @@
-import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, ReactNode } from 'react';
+import React, { createContext, useContext, useMemo, useCallback, ReactNode } from 'react';
 import { Loan, LoanPayment, LoanType } from '../types';
-import { useAuth, apiFetchWithTimeout } from './AuthContext';
+import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
 import { uid, sanitizeString } from '../utils/crypto';
 import { ymd } from '../utils/formatters';
 import { seedDemoLoans, migrateLoan } from '../utils/sampleData';
 import { calculateLoanDetails } from '../utils/loanCalculations';
-import { loadCollection, saveCollection } from '../utils/storage';
-import { mergeRemoteAndLocal, sortByTime } from '../utils/syncMerge';
+import { useSyncedCollection, SyncOutcome } from '../hooks/useSyncedCollection';
 
 interface LoanTotals { totalPrincipal: number; totalInterest: number; totalOutstanding: number; activeCount: number; settledCount: number; }
 
@@ -19,7 +18,7 @@ interface LoanContextType {
   addPayment: (loanId: string, payment: { amount: number | string; date: string; type: 'interest' | 'principal' | 'both'; principalPaid?: number | string; interestPaid?: number | string; note?: string }) => Promise<{ success: boolean; error?: string }>;
   deletePayment: (loanId: string, paymentId: string) => Promise<boolean>;
   toggleLoanStatus: (loanId: string) => Promise<boolean>;
-  syncLoansNow: (silent?: boolean) => Promise<void>;
+  syncLoansNow: (silent?: boolean) => Promise<SyncOutcome>;
 }
 
 const LoanContext = createContext<LoanContextType | undefined>(undefined);
@@ -28,55 +27,9 @@ export const LoanProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const { user } = useAuth();
   const { toast } = useToast();
 
-  const [loans, setLoans] = useState<Loan[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isSyncing, setIsSyncing] = useState(false);
-
-  // ── Load ────────────────────────────────────────────────────────────────────
-  useEffect(() => {
-    let isMounted = true;
-
-    const loadData = async () => {
-      if (!user) { if (isMounted) { setLoans([]); setIsLoading(false); } return; }
-
-      const isDemo = user.email === 'demo@fund.local';
-      try {
-        const list = await loadCollection('loans', user.id, user.email, undefined, isDemo, seedDemoLoans);
-        if (!isMounted) return;
-        setLoans(sortByTime(list, 'createdAt'));
-        setIsLoading(false);
-
-        if (isDemo) return;
-
-        const queryUrl = `/api/loans?userId=${encodeURIComponent(user.id)}&email=${encodeURIComponent(user.email)}`;
-        const { data } = await apiFetchWithTimeout<{ loans: Loan[] }>(queryUrl, undefined, 8000);
-        if (!isMounted || !data?.loans) return;
-
-        const remoteList = data.loans.map(migrateLoan);
-        let merged = loans;
-        if (remoteList.length > 0) {
-          merged = mergeRemoteAndLocal(loans, remoteList, 'updatedAt');
-        } else if (loans.length > 0) {
-          await apiFetchWithTimeout('/api/loans/sync', { userId: user.id, email: user.email, loans }, 8000).catch(() => {});
-        }
-        if (isMounted) {
-          merged = sortByTime(merged, 'createdAt');
-          setLoans(merged);
-          await saveCollection('loans', user.id, user.email, merged).catch(() => {});
-        }
-      } catch (err) { console.error('Failed to load loans:', err); }
-      finally { if (isMounted) setIsLoading(false); }
-    };
-
-    loadData();
-    return () => { isMounted = false; };
-  }, [user]);
-
-  // ── Persist ─────────────────────────────────────────────────────────────────
-  const persist = useCallback(async (list: Loan[]) => {
-    if (!user) return;
-    try { await saveCollection('loans', user.id, user.email, list); } catch (err) { console.error('Failed to persist loans:', err); }
-  }, [user]);
+  const {
+    items: loans, isLoading, isSyncing, commit, removeItems, syncNow: runSync, getList,
+  } = useSyncedCollection<Loan>({ kind: 'loans', user, sortKey: 'createdAt', migrate: migrateLoan, seedDemo: seedDemoLoans });
 
   // ── Filtered lists & totals ─────────────────────────────────────────────────
   const toPayLoans = useMemo(() => loans.filter(l => l.type === 'to_pay'), [loans]);
@@ -110,47 +63,38 @@ export const LoanProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     const isEditing = !!loanData.id;
     const now = Date.now();
-    let targetLoan: Loan; let updatedList: Loan[];
+    const fields = {
+      type: loanData.type, person: personClean, phone: loanData.phone ? sanitizeString(loanData.phone, 30) : undefined,
+      principal: Math.round(parsedPrincipal * 100) / 100, dueDate: loanData.dueDate || undefined, interestRate: cleanRate,
+      interestType: loanData.interestType, note: loanData.note ? sanitizeString(loanData.note, 200) : '', updatedAt: now, synced: false,
+    };
 
     if (isEditing) {
-      const existing = loans.find(l => l.id === loanData.id);
+      const existing = getList().find(l => l.id === loanData.id);
       if (!existing) return { success: false, error: 'Loan not found' };
-      targetLoan = { ...existing, type: loanData.type, person: personClean, phone: loanData.phone ? sanitizeString(loanData.phone, 30) : undefined, principal: Math.round(parsedPrincipal * 100) / 100, startDate: loanData.startDate || existing.startDate, dueDate: loanData.dueDate || undefined, interestRate: cleanRate, interestType: loanData.interestType, note: loanData.note ? sanitizeString(loanData.note, 200) : '', updatedAt: now, synced: false };
-      updatedList = loans.map(l => (l.id === targetLoan.id ? targetLoan : l));
+      const updated: Loan = { ...existing, ...fields, startDate: loanData.startDate || existing.startDate };
+      commit(prev => prev.map(l => (l.id === updated.id ? updated : l)));
     } else {
-      targetLoan = { id: uid(), type: loanData.type, person: personClean, phone: loanData.phone ? sanitizeString(loanData.phone, 30) : undefined, principal: Math.round(parsedPrincipal * 100) / 100, startDate: loanData.startDate || ymd(new Date()), dueDate: loanData.dueDate || undefined, interestRate: cleanRate, interestType: loanData.interestType, note: loanData.note ? sanitizeString(loanData.note, 200) : '', payments: [], status: 'active', createdAt: now, updatedAt: now, synced: false };
-      updatedList = [targetLoan, ...loans];
-    }
-
-    setLoans(updatedList);
-    await persist(updatedList);
-
-    if (user && user.email !== 'demo@fund.local') {
-      apiFetchWithTimeout<{ success: boolean }>('/api/loans/sync', { userId: user.id, email: user.email, loans: [targetLoan] }, 8000)
-        .then(({ data }) => { if (data?.success) { const marked = updatedList.map(l => (l.id === targetLoan.id ? { ...l, synced: true } : l)); setLoans(marked); persist(marked).catch(() => {}); } }).catch(() => {});
+      const created: Loan = { id: uid(), ...fields, startDate: loanData.startDate || ymd(new Date()), payments: [], status: 'active', createdAt: now };
+      commit(prev => [created, ...prev]);
     }
 
     toast(isEditing ? 'Loan record updated' : 'Loan record added');
     return { success: true };
-  }, [loans, persist, toast, user]);
+  }, [commit, getList, toast]);
 
   const deleteLoan = useCallback(async (id: string) => {
-    const updatedList = loans.filter(l => l.id !== id);
-    setLoans(updatedList);
-    await persist(updatedList);
-    if (user && user.email !== 'demo@fund.local') {
-      apiFetchWithTimeout(`/api/loans/${encodeURIComponent(id)}?userId=${encodeURIComponent(user.id)}&email=${encodeURIComponent(user.email)}`, undefined, 8000, 'DELETE').catch(() => {});
-    }
+    removeItems([id]);
     toast('Loan record deleted');
     return true;
-  }, [loans, persist, toast, user]);
+  }, [removeItems, toast]);
 
   // ── CRUD: Payment ───────────────────────────────────────────────────────────
   const addPayment = useCallback(async (loanId: string, payment: { amount: number | string; date: string; type: 'interest' | 'principal' | 'both'; principalPaid?: number | string; interestPaid?: number | string; note?: string }) => {
     const parsedAmount = typeof payment.amount === 'number' ? payment.amount : parseFloat(payment.amount);
     if (!isFinite(parsedAmount) || isNaN(parsedAmount) || parsedAmount <= 0) return { success: false, error: 'Please enter a valid payment amount' };
 
-    const existingLoan = loans.find(l => l.id === loanId);
+    const existingLoan = getList().find(l => l.id === loanId);
     if (!existingLoan) return { success: false, error: 'Loan not found' };
 
     const cleanDate = payment.date || ymd(new Date());
@@ -173,21 +117,14 @@ export const LoanProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const isNowSettled = detailsAfter.remainingPrincipal <= 0 && detailsAfter.unpaidInterest <= 0;
 
     const updatedLoan: Loan = { ...existingLoan, payments: updatedPayments, status: isNowSettled ? 'settled' : existingLoan.status, updatedAt: now, synced: false };
-    const updatedList = loans.map(l => (l.id === loanId ? updatedLoan : l));
-    setLoans(updatedList);
-    await persist(updatedList);
-
-    if (user && user.email !== 'demo@fund.local') {
-      apiFetchWithTimeout<{ success: boolean }>('/api/loans/sync', { userId: user.id, email: user.email, loans: [updatedLoan] }, 8000)
-        .then(({ data }) => { if (data?.success) { const marked = updatedList.map(l => (l.id === loanId ? { ...l, synced: true } : l)); setLoans(marked); persist(marked).catch(() => {}); } }).catch(() => {});
-    }
+    commit(prev => prev.map(l => (l.id === loanId ? updatedLoan : l)));
 
     toast(isNowSettled ? 'Payment added — Loan is fully settled! 🎉' : 'Payment recorded');
     return { success: true };
-  }, [loans, persist, toast, user]);
+  }, [commit, getList, toast]);
 
   const deletePayment = useCallback(async (loanId: string, paymentId: string) => {
-    const existingLoan = loans.find(l => l.id === loanId);
+    const existingLoan = getList().find(l => l.id === loanId);
     if (!existingLoan) return false;
     const updatedPayments = (existingLoan.payments || []).filter(p => p.id !== paymentId);
     const now = Date.now();
@@ -195,61 +132,33 @@ export const LoanProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const details = calculateLoanDetails(updatedLoanTemp);
     const status = details.remainingPrincipal > 0 ? 'active' : existingLoan.status;
     const updatedLoan: Loan = { ...existingLoan, payments: updatedPayments, status, updatedAt: now, synced: false };
-    const updatedList = loans.map(l => (l.id === loanId ? updatedLoan : l));
-    setLoans(updatedList);
-    await persist(updatedList);
-    if (user && user.email !== 'demo@fund.local') {
-      apiFetchWithTimeout('/api/loans/sync', { userId: user.id, email: user.email, loans: [updatedLoan] }, 8000).catch(() => {});
-    }
+    commit(prev => prev.map(l => (l.id === loanId ? updatedLoan : l)));
     toast('Payment record removed');
     return true;
-  }, [loans, persist, toast, user]);
+  }, [commit, getList, toast]);
 
   const toggleLoanStatus = useCallback(async (loanId: string) => {
-    const existingLoan = loans.find(l => l.id === loanId);
+    const existingLoan = getList().find(l => l.id === loanId);
     if (!existingLoan) return false;
     const newStatus = existingLoan.status === 'active' ? 'settled' : 'active';
     const now = Date.now();
     const updatedLoan: Loan = { ...existingLoan, status: newStatus, updatedAt: now, synced: false };
-    const updatedList = loans.map(l => (l.id === loanId ? updatedLoan : l));
-    setLoans(updatedList);
-    await persist(updatedList);
-    if (user && user.email !== 'demo@fund.local') {
-      apiFetchWithTimeout('/api/loans/sync', { userId: user.id, email: user.email, loans: [updatedLoan] }, 8000).catch(() => {});
-    }
+    commit(prev => prev.map(l => (l.id === loanId ? updatedLoan : l)));
     toast(newStatus === 'settled' ? 'Marked as settled ✓' : 'Marked as active');
     return true;
-  }, [loans, persist, toast, user]);
+  }, [commit, getList, toast]);
 
   // ── Sync ────────────────────────────────────────────────────────────────────
-  const syncLoansNow = useCallback(async (silent = false) => {
-    if (!user || user.email === 'demo@fund.local') { if (!silent) toast('Demo mode: operates locally'); return; }
-
-    setIsSyncing(true);
-    try {
-      const queryUrl = `/api/loans?userId=${encodeURIComponent(user.id)}&email=${encodeURIComponent(user.email)}`;
-      const { data, error } = await apiFetchWithTimeout<{ loans: Loan[] }>(queryUrl, undefined, 8000);
-      if (error) { if (!silent) toast(`Sync failed: ${error}`); return; }
-
-      const remoteList = (data?.loans || []).map(migrateLoan);
-      const map = new Map<string, Loan>();
-      for (const r of remoteList) map.set(r.id, r);
-
-      const toUpload: Loan[] = [];
-      for (const l of loans) {
-        if (!l.synced || !map.has(l.id)) { toUpload.push(l); map.set(l.id, l); }
-        else { const rem = map.get(l.id)!; if ((l.updatedAt || 0) > (rem.updatedAt || 0)) { toUpload.push(l); map.set(l.id, l); } }
-      }
-
-      if (toUpload.length > 0) await apiFetchWithTimeout('/api/loans/sync', { userId: user.id, email: user.email, loans: toUpload }, 8000);
-
-      const merged = sortByTime(Array.from(map.values()), 'createdAt');
-      setLoans(merged);
-      await persist(merged);
-      if (!silent) toast('Loans synchronized with cloud ✓');
-    } catch { if (!silent) toast('Sync failed — check connection'); }
-    finally { setIsSyncing(false); }
-  }, [user, loans, persist, toast]);
+  const syncLoansNow = useCallback(async (silent = false): Promise<SyncOutcome> => {
+    const result = await runSync();
+    if (!silent) {
+      if (result.status === 'ok') toast('Loans synchronized with cloud ✓');
+      else if (result.status === 'error') toast(`Sync failed: ${result.error}`);
+      else if (result.reason === 'demo') toast('Demo mode: operates locally');
+      else if (result.reason === 'local') toast('Sign in while online to enable cloud sync');
+    }
+    return result;
+  }, [runSync, toast]);
 
   return (
     <LoanContext.Provider value={{ loans, toPayLoans, toReceiveLoans, toPayTotals, toReceiveTotals, isLoading, isSyncing, saveLoan, deleteLoan, addPayment, deletePayment, toggleLoanStatus, syncLoansNow }}>
@@ -264,4 +173,3 @@ export const useLoans = (): LoanContextType => {
   return context;
 };
 
-// Final release
