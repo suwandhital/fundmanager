@@ -10,6 +10,9 @@
 #   EXPO_UPDATES_PRIVATE_KEY     contents of keys/private-key.pem
 #   ANDROID_KEYSTORE_BASE64      contents of keys/release.p12.base64
 #   ANDROID_KEYSTORE_PASSWORD    contents of keys/keystore-password.txt
+#
+# Note: pushes that only touch *.md / LICENSE (and empty commits) do not trigger a release.
+# To re-run without code changes use Actions -> Release -> Run workflow.
 
 name: Release
 
